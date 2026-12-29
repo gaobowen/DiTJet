@@ -89,14 +89,41 @@ class ChunkedFF(nn.Module):
         return result
 
 
-class _ModulationTable(nn.Module):
-    def __init__(self, rows, clock):
+class _RefinedPrompt(nn.Module):
+    def __init__(self, embeddings):
         super().__init__()
-        # Keep tables on the host. A step needs only its own few modulation rows.
-        self.rows, self.clock = rows, clock
+        self.register_buffer("embeddings", embeddings, persistent=False)
+
+    def forward(self, _):
+        return self.embeddings
+
+
+def cache_prompt(model, prompt, device, options, stats):
+    """The two BF16 refiner blocks depend only on the request's fixed prompt."""
+    from .memory import stream_blocks
+
+    embedder = model.context_embedder.to(device)
+    refiner = model.token_refiner
+    refiner.final_norm.to(device)
+    with stream_blocks(refiner.refiner_blocks, device, options, stats):
+        embeddings = refiner(embedder(prompt.to(device=device, dtype=embedder.weight.dtype)))
+
+    def check_prompt(module, args, kwargs):
+        if kwargs.get("encoder_hidden_states") is not prompt:
+            raise RuntimeError("Prompt changed during denoising. Rebuild the prompt cache.")
+
+    model.register_forward_pre_hook(check_prompt, with_kwargs=True)
+    model.context_embedder = _RefinedPrompt(embeddings)
+    model.token_refiner = nn.Identity()
+
+
+class _ModulationTable(nn.Module):
+    def __init__(self, index, active):
+        super().__init__()
+        self.index, self.active = index, active
 
     def forward(self, temb):
-        return self.rows[self.clock[0]].to(temb.device).chunk(6, dim=-1)
+        return self.active[0][self.index].chunk(6, dim=-1)
 
 
 def cache_adaln(model, row_plan, device):
@@ -108,22 +135,28 @@ def cache_adaln(model, row_plan, device):
     model.time_proj.to(device)
     emb = model.time_proj(torch.cat(times).to(device))
     emb = model.time_embedder(emb.to(next(model.time_embedder.parameters()).dtype))
-    clock = [-1]
+    step = 0
+    tables = []
+    active = [None]
+    lengths = [t.numel() * 3 for t in times]
     saved = 0
     for block in model.transformer_blocks:
         projection = block.adaln_proj.to(device)
         saved += sum(t.nbytes for t in projection.parameters())
         table = torch.cat(projection(emb), dim=-1).cpu()
-        lengths = [t.numel() * 3 for t in times]
-        block.adaln_proj = _ModulationTable(table.split(lengths), clock)
+        block.adaln_proj = _ModulationTable(len(tables), active)
+        tables.append(table.split(lengths))
         saved -= table.nbytes
         del projection
 
     def select(module, args, kwargs):
-        step = clock[0] + 1
+        nonlocal step
         if step >= len(times) or kwargs.get("timestep") is not times[step]:
             raise RuntimeError("AdaLN schedule mismatch. Rebuild the request-specific cache.")
-        clock[0] = step
+        # One transfer per step. Blocking inside every block would stall the
+        # CPU while the previous kernels run and delay the next weight prefetch.
+        active[0] = torch.stack([rows[step] for rows in tables]).to(device)
+        step += 1
 
     model.register_forward_pre_hook(select, with_kwargs=True)
     return saved

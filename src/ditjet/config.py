@@ -21,6 +21,7 @@ class Options:
     tile: int = 256
     scratch: Path | None = None
     reference_image_short_edge: int | None = None
+    full_verify: bool = False
 
     def __post_init__(self):
         if self.quantization not in MODES:

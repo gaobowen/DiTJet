@@ -51,9 +51,14 @@ def _condition(pipe, block, state, model, device, opts, stats, scratch, vision):
 
 def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
     from .memory import stream_blocks
-    from .models import ChunkedFF, cache_adaln
+    from .models import ChunkedFF, cache_adaln, cache_prompt
 
-    # Stream refiner layers as well. They account for ~1.4 GiB in bfloat16.
+    # Release the one-shot refiner before budgeting the repeated denoiser.
+    refiner = stats["refiner"] = {}
+    cache_prompt(model, state.get("prompt_embeds"), device, opts, refiner)
+    for key in ("peak_allocated_mib", "peak_reserved_mib"):
+        if key in refiner:
+            stats[key] = refiner[key]
     if opts.adaln_cache:
         stats["adaln_saved_bytes"] = cache_adaln(model, state.get("row_timestep_plan"), device)
     blocks = model.transformer_blocks
@@ -61,12 +66,11 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
         layer.ff = ChunkedFF(layer.ff)
     _prepare_blocks(blocks, opts.quantization, device, scratch)
     for key, module in model.named_children():
-        if key not in ("transformer_blocks", "token_refiner"):
+        if key != "transformer_blocks":
             module.to(device)
-    model.token_refiner.final_norm.to(device)
     setattr(pipe, name, model)
     try:
-        with stream_blocks([*model.token_refiner.refiner_blocks, *blocks], device, opts, stats):
+        with stream_blocks(blocks, device, opts, stats):
             block(pipe, state)
     finally:
         setattr(pipe, name, None)
@@ -252,8 +256,8 @@ def generate(
         Path(opts.scratch).mkdir(parents=True, exist_ok=True)
     with torch.inference_mode():
         state = _state(prompt, opts, image, last_image, references)
-        with stage("verify", stages, device):
-            verify(root, workflow)
+        with stage("verify", stages, device) as stats:
+            stats.update(verify(root, workflow, reuse=not opts.full_verify))
         pipe = build_pipeline(root, workflow, device)
         _run(pipe, state, workflow, lambda name: load_module(root / name), opts, stages)
         with stage("export", stages, device):

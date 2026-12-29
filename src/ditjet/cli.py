@@ -59,6 +59,7 @@ def main(argv=None):
     p.add_argument("--scratch", type=Path, help="File-back quantized layers here to reduce RAM use")
     p.add_argument("--no-prefetch", dest="prefetch", action="store_false")
     p.add_argument("--no-adaln-cache", dest="adaln_cache", action="store_false")
+    p.add_argument("--full-verify", action="store_true", help="Rehash even unchanged weight shards")
     args = vars(parser.parse_args(argv))
     command = args.pop("command")
     try:

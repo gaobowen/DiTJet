@@ -40,23 +40,24 @@ class Plan:
 
 
 def plan_blocks(sizes: list[int], budget: int, prefetch: bool) -> Plan:
-    if not sizes or sum(sizes) <= budget:
+    total = sum(sizes)
+    if not sizes or total <= budget:
         return Plan(len(sizes), 0, 0, 0, budget)
     if max(sizes) > budget:
         raise RuntimeError(
             f"Not enough free VRAM for a block ({max(sizes, default=0) / MIB:.0f} MiB) "
             f"after reserve ({budget / MIB:.0f} MiB left). Close GPU apps or use lower precision."
         )
-    # Spend memory on overlapping transfers first, then retain a contiguous prefix.
-    slots = 2 if prefetch and 2 * max(sizes) <= budget else 1
-    resident = 0
-    left = budget - slots * max(sizes)
-    for size in sizes:
-        if size > left:
-            break
-        resident += 1
-        left -= size
-    return Plan(resident, len(sizes) - resident, slots, max(sizes[resident:]), budget)
+    # Only the swapped suffix must fit a slot. A large resident layer should
+    # not reduce the available space twice more by inflating both swap slots.
+    for slots in (2, 1) if prefetch else (1,):
+        prefix, largest = total, 0
+        for resident in reversed(range(len(sizes))):
+            prefix -= sizes[resident]
+            largest = max(largest, sizes[resident])
+            if prefix + slots * largest <= budget:
+                return Plan(resident, len(sizes) - resident, slots, largest, budget)
+    raise AssertionError("A single slot must fit the largest block")
 
 
 def _tensors(block):
@@ -166,6 +167,7 @@ def stream_blocks(blocks, device, options, report, *, reserve=None):
         slots = [_Slot(plan.slot_bytes, device, None)]
         report["fallback"] = "synchronous copy"
     report["plan"] = asdict(plan)
+    report["resident_weight_bytes"] = sum(sizes[: plan.resident])
     if plan.slots == 2:
         stream.wait_stream(torch.cuda.current_stream())
     stats = [{"copies": [], "runs": [], "bytes": 0, "peak": 0, "extra": 0} for _ in blocks]
@@ -178,7 +180,7 @@ def stream_blocks(blocks, device, options, report, *, reserve=None):
 
         def before(module, args):
             if slot:
-                if index == 0 or plan.slots == 1:
+                if plan.slots == 1 or i == 0:
                     slot.load(module, layer)
                 slot.bind()
                 if plan.slots == 2 and i + 1 < len(blocks):
@@ -197,6 +199,9 @@ def stream_blocks(blocks, device, options, report, *, reserve=None):
                 layer["extra"] = max(layer["extra"], peak - layer["entry"])
             if slot and getattr(slot, "bindings", None):
                 slot.release()
+            if i == 0 and plan.resident and plan.slots == 2 and output is not None:
+                # Overlap the first upload with the resident prefix too.
+                slots[0].load(blocks[plan.resident], stats[plan.resident])
 
         if slot is None:
             block.to(device)
@@ -221,6 +226,8 @@ def stream_blocks(blocks, device, options, report, *, reserve=None):
             }
             for i, s in enumerate(stats)
         ]
+        report["swap_h2d_bytes"] = sum(s["h2d_bytes"] for s in report["layers"])
+        report["swap_h2d_ms"] = sum(s["h2d_ms"] for s in report["layers"])
     finally:
         for handle in handles:
             handle.remove()

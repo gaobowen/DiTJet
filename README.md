@@ -44,10 +44,21 @@ already verified files. The original duplicate layouts and Python scripts in
 the model repository are not needed.
 
 The package includes a [file manifest](src/ditjet/h3_manifest.json) pinned to
-a specific Hub commit. Each required file is checked against its size and SHA-256
-before loading. Keep model component directories free of other files. Only local
-Safetensors data is loaded with fixed model classes. Verification reads the
-whole selected partition and can be a significant part of startup time.
+a specific Hub commit. Keep model component directories free of other files.
+Only local Safetensors data is loaded with fixed model classes.
+
+Download, `ditjet verify` and `ditjet generate --full-verify` always check SHA-256
+for every selected file, using up to six workers. Normal generation still
+hashes all configs, tokenizer files, new shards and changed shards. On Linux
+and WSL it can reuse previous SHA-256 results for unchanged Safetensors files.
+The private cache is under `$XDG_CACHE_HOME/ditjet/verified-v1` (by default
+`~/.cache/ditjet/verified-v1`). A receipt is tied to the model path, revision,
+expected digest, device, inode, size, modification time and change time. If
+the cache is unavailable or invalid, verification falls back to hashing.
+
+Use `--full-verify` for untrusted storage or to detect corruption that leaves
+filesystem metadata unchanged. The profile's `verify` stage includes the
+number of files and bytes actually hashed and the number reused.
 
 ## Generate
 
@@ -80,11 +91,12 @@ HF_HUB_OFFLINE=1 ditjet generate \
 
 ### Memory controls
 
-The engine maps checkpoint shards, loads components by stage and releases
-the text encoder before denoising. It computes the AdaLN projections for the
-actual video, audio and conditioning timesteps, then discards the projection
-weights. This table belongs to a single request. Use `--no-adaln-cache` to
-run the original projections.
+The engine maps checkpoint shards and loads components by stage. It releases
+the text encoder, runs the prompt projection and token refiner once, then
+releases their weights before sizing the denoiser's resident layers. The
+refined prompt belongs to one request. The engine precomputes AdaLN for the
+actual video, audio and conditioning timesteps and transfers all modulation
+rows for a step together. Use `--no-adaln-cache` to run the original projections.
 
 The planner uses free memory and `--vram-mib` to choose a resident prefix and
 one or two swap buffers. A second buffer enables asynchronous prefetch via
@@ -161,7 +173,76 @@ HF_HUB_OFFLINE=1 python benchmarks/e2e.py --output outputs/benchmark.mp4 \
 `--allocator-mib` caps the PyTorch CUDA allocator for the benchmark. GPU
 contexts and memory used outside that allocator can increase device usage.
 
-### Full checkpoint results
+To compare text-only runs, keep the MP4 and JSON files together. The comparison
+checks the input settings, GPU UUID and output file hashes. It reports
+denoiser block swaps separately from stage duration. Swap traffic counts
+host-to-device weight uploads through swap buffers. Initial placement, runtime
+quantization and the small AdaLN tables are outside that counter. CUDA copy
+times can overlap computation.
+
+```bash
+python benchmarks/e2e.py --allocator-mib 7168 --full-verify --output outputs/full.mp4
+python benchmarks/e2e.py --allocator-mib 7168 --output outputs/reuse.mp4
+python benchmarks/compare.py outputs/before.json outputs/full.json outputs/reuse.json
+```
+
+Use the same command without `--full-verify` on the baseline checkout to
+produce `outputs/before.mp4` and its profile before running the new build.
+For a 40 GiB A100 test without an allocator cap, omit `--allocator-mib`
+and pass `--vram-mib 40960` on both builds. The planner still accounts for
+free memory and activation headroom.
+
+### Frame quality
+
+Run scoring after generation to keep the quality model outside the benchmark
+timings and memory peaks. Install the optional quality dependencies and review
+the [MUSIQ checkpoint and its license](https://huggingface.co/chaofengc/IQA-PyTorch-Weights/blob/d2af2e56a564959ea8bb989b78add5c4371046c5/musiq_koniq_ckpt-e95806b9.pth)
+before downloading the separate weights.
+
+```bash
+uv pip install -e '.[quality]'
+hf download chaofengc/IQA-PyTorch-Weights musiq_koniq_ckpt-e95806b9.pth \
+  --revision d2af2e56a564959ea8bb989b78add5c4371046c5 --local-dir models/quality
+python benchmarks/quality.py outputs/before.mp4 outputs/full.mp4 outputs/reuse.mp4 \
+  --output outputs/quality.json
+```
+
+The script checks the checkpoint digest, scores every decoded RGB frame using
+[MUSIQ](https://research.google/pubs/musiq-multi-scale-image-quality-transformer/)
+trained on KonIQ-10k, and reports the mean and 5th/95th percentiles. Higher
+scores indicate better predicted still-image quality on an approximate 0–100
+scale. It also compares frame timestamps, RGB SSIM and maximum 8-bit channel
+error against the first video. Identical outputs can have a modest MUSIQ
+score. These metrics do not assess motion naturalness, prompt fit or sound.
+
+### Verification and swap measurements
+
+These are individual text-only runs on one A100 PCIe 40 GB with identical
+512 × 288 output, 124 frames, seed 42, 49 denoising passes, INT8 DiT and BF16
+text. The baseline is `29eba0f`. Both budgets use 1536 MiB of activation
+headroom. Peak device usage was sampled every 500 ms. Total time covers
+`generate()`, including verification and export. Scoring ran separately.
+
+| Allocator | Build | Verify (s) | Denoise (s) | Denoiser swaps (GiB) | Total (s) | Peak (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 7 GiB | Baseline | 337.941 | 222.54 | 774.29 | 581.59 | 6847 |
+| 7 GiB | Optimized, full SHA-256 | 55.905 | 169.21 | 668.71 | 247.20 | 7045 |
+| 7 GiB | Optimized, cache hits | 0.052 | 166.59 | 668.71 | 186.99 | 7045 |
+| Uncapped | Baseline | 343.618 | 162.63 | 0 | 534.02 | 38731 |
+| Uncapped | Optimized, cache hits | 0.045 | 162.39 | 0 | 190.61 | 38731 |
+
+The 7 GiB runs swapped 38 denoiser blocks per pass after optimization, down
+from 44. Aggregate swap copy time fell from 67.65 s to 58.75–60.46 s. The
+uncapped runs kept the full denoiser resident and took about 190 s each
+excluding verification. Cache hits covered all 32 weight shards. The other
+30 files were hashed again. Filesystem page caches were left in place.
+
+All five MP4 files had the same SHA-256. Each had a mean MUSIQ of 64.14
+(5th–95th percentiles 60.97–67.47), RGB SSIM of 1.000 and zero maximum channel
+error against the baseline across all 124 frames. This comparison covers
+one prompt and seed.
+
+### Initial full checkpoint results (29eba0f)
 
 One A100 PCIe 40 GB ran each workflow at 512 × 288, 124 frames, seed 42,
 49 denoising passes, BF16 text and INT8 DiT. Each MP4 decoded to 24 fps video

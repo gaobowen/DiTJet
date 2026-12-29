@@ -6,7 +6,7 @@ from torch import nn
 
 import ditjet.memory as mem
 from ditjet import Options
-from ditjet.models import cache_adaln
+from ditjet.models import cache_adaln, cache_prompt
 from ditjet.quant import PackedLinear, pack6, quantize, unpack6
 
 
@@ -50,13 +50,16 @@ def test_plan():
     assert mem.plan_blocks([4] * 5, 12, False).resident == 2
     with pytest.raises(RuntimeError):
         mem.plan_blocks([4] * 5, 3, True)
+    p = mem.plan_blocks([8, 8] + [4] * 8, 32, True)
+    assert (p.resident, p.swapped, p.slot_bytes) == (4, 6, 4)
+    assert p.slots == 2
 
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")
-@pytest.mark.parametrize("prefetch", [True, False])
+@pytest.mark.parametrize("prefetch,capacity", [(True, 2), (True, 3), (True, 5), (False, 3)])
 @torch.inference_mode()
-def test_repeated_swap(monkeypatch, prefetch):
+def test_repeated_swap(monkeypatch, prefetch, capacity):
     layers = nn.ModuleList(
         nn.Sequential(nn.Linear(64, 128), nn.SiLU(), nn.Linear(128, 64)) for _ in range(6)
     )
@@ -67,7 +70,7 @@ def test_repeated_swap(monkeypatch, prefetch):
     size = mem.block_bytes(layers[0])
     opts = Options(prefetch=prefetch)
     monkeypatch.setattr(
-        mem, "available_bytes", lambda: (opts.reserve_mib * 2**20 + size * 3, 2**33)
+        mem, "available_bytes", lambda: (opts.reserve_mib * 2**20 + size * capacity, 2**33)
     )
     with mem.stream_blocks(layers, torch.device("cuda"), opts, stats):
         for _ in range(3):
@@ -83,11 +86,14 @@ def test_repeated_swap(monkeypatch, prefetch):
             torch.testing.assert_close(y, z)
     assert stats["plan"]["slots"] == (2 if prefetch else 1)
     assert stats["layers"][-1]["h2d_bytes"] == 6 * size
+    assert stats["swap_h2d_bytes"] == stats["plan"]["swapped"] * 6 * size
+    assert stats["resident_weight_bytes"] == stats["plan"]["resident"] * size
+    assert stats["swap_h2d_ms"] > 0
     assert next(layers[-1].buffers()).device.type == "cpu"
 
 
 @torch.inference_mode()
-def test_adaln_matches_uncached():
+def test_cached_prompt_and_adaln_match_uncached():
     from diffusers import MiniMaxH3Transformer3DModel
 
     model = MiniMaxH3Transformer3DModel(
@@ -106,12 +112,15 @@ def test_adaln_matches_uncached():
     baseline = copy.deepcopy(model)
     plan = [(torch.tensor([1.0]), None), (torch.tensor([0.4, 0.8]), None)]
     cache_adaln(model, plan, torch.device("cpu"))
+    prompt = torch.randn(1, 1, 32)
+    cache_prompt(model, prompt, torch.device("cpu"), Options(), {})
+    assert isinstance(model.token_refiner, nn.Identity)
     assert not hasattr(model.transformer_blocks[0].adaln_proj, "linear")
     for t, _ in plan:
         inputs = {
             "hidden_states": torch.randn(1, 3, 96),
             "audio_hidden_states": torch.randn(1, 2, 32),
-            "encoder_hidden_states": torch.randn(1, 1, 32),
+            "encoder_hidden_states": prompt,
             "timestep": t,
             "timestep_indices": torch.arange(6) % len(t),
             "position_ids": torch.randn(6, 3),
@@ -124,3 +133,8 @@ def test_adaln_matches_uncached():
         torch.testing.assert_close(model(**inputs), baseline(**inputs))
     with pytest.raises(RuntimeError, match="schedule mismatch"):
         model(**inputs)
+
+    other = copy.deepcopy(baseline)
+    cache_prompt(other, prompt, torch.device("cpu"), Options(), {})
+    with pytest.raises(RuntimeError, match="Prompt changed"):
+        other(**{**inputs, "encoder_hidden_states": prompt.clone()})

@@ -172,6 +172,7 @@ def test_cuda_pipeline(small, tmp_path, monkeypatch):
     )
     report = generate(small, "xxx", tmp_path / "out.mp4", options=opts)
     assert report["stages"]["denoise.denoise"]["layers"][-1]["calls"] == 2
+    assert report["stages"]["denoise.denoise"]["refiner"]["layers"][0]["calls"] == 1
     for name in ["text_encoder", "denoise.denoise", "decode.video"]:
         stage = report["stages"][name]
         assert stage["peak_reserved_mib"] >= stage["peak_allocated_mib"]

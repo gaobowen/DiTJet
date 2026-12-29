@@ -76,6 +76,7 @@ def main():
     parser.add_argument("--quantization", default=Options.quantization)
     parser.add_argument("--text-quantization", default=Options.text_quantization)
     parser.add_argument("--scratch", type=Path)
+    parser.add_argument("--full-verify", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = vars(parser.parse_args())
     root, output = args.pop("model_dir"), args.pop("output")
