@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ditjet"
+version = "0.1.0"
+description = "Standalone local MiniMax H3 inference for low-VRAM NVIDIA GPUs"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "torch==2.10.0", "torchvision==0.25.0", "diffusers==0.43.0",
+    "transformers==5.27.1", "accelerate==1.16.0", "safetensors==0.8.0",
+    "huggingface-hub==2.8.0", "av==19.1.0", "pillow>=10", "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.12"]
+
+[project.scripts]
+ditjet = "ditjet.cli:main"
+
+[tool.setuptools.package-data]
+ditjet = ["h3_manifest.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["cuda: requires a CUDA GPU"]
+
+[tool.ruff]
+line-length = 100

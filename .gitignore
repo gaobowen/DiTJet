@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# DiTJet local checkpoints, scratch and generated media
+/models/
+/outputs/
+/.ditjet/
+*.safetensors

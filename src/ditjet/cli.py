@@ -1,0 +1,94 @@
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .checkpoint import MANIFEST, download, required_files, verify
+from .config import MIB, MODES, Options
+from .engine import generate
+
+
+def doctor():
+    import torch
+
+    from .memory import available_bytes
+
+    data = {
+        "torch": str(torch.__version__),
+        "cuda": torch.version.cuda,
+        "available": torch.cuda.is_available(),
+    }
+    if data["available"]:
+        free, total = available_bytes()
+        data.update(
+            gpu=torch.cuda.get_device_name(),
+            free_mib=free // MIB,
+            total_mib=total // MIB,
+            bf16=torch.cuda.is_bf16_supported(including_emulation=False),
+        )
+    return data
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="ditjet")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("doctor", help="Inspect PyTorch and current GPU memory")
+    for command in ("download", "verify", "generate"):
+        p = commands.add_parser(command)
+        p.add_argument("--model-dir", type=Path, default=Path("models/MiniMax-H3"))
+        if command != "generate":
+            p.add_argument("--workflow", choices=("t2va", "fl2va", "ref2va", "all"), default="t2va")
+        if command == "download":
+            p.add_argument("--dry-run", action="store_true")
+    p = commands.choices["generate"]
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--image", type=Path)
+    p.add_argument("--last-image", type=Path)
+    p.add_argument("--reference", action="append", default=[], metavar="TYPE=FILE")
+    p.add_argument(
+        "--reference-image-short-edge", type=int, help="Resize Ref2VA images (H3 default 2048)"
+    )
+    p.add_argument("--profile", type=Path, help="Write stage and layer timings to JSON")
+    for name in ("width", "height", "frames", "steps", "seed", "vram_mib", "reserve_mib", "tile"):
+        p.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(Options, name))
+    p.add_argument("--quantization", choices=MODES, default=Options.quantization, help="DiT layers")
+    p.add_argument(
+        "--text-quantization", choices=MODES, default=Options.text_quantization, help="Qwen layers"
+    )
+    p.add_argument("--scratch", type=Path, help="File-back quantized layers here to reduce RAM use")
+    p.add_argument("--no-prefetch", dest="prefetch", action="store_false")
+    p.add_argument("--no-adaln-cache", dest="adaln_cache", action="store_false")
+    args = vars(parser.parse_args(argv))
+    command = args.pop("command")
+    try:
+        if command == "doctor":
+            print(json.dumps(doctor(), indent=2))
+        elif command == "generate":
+            profile = args.pop("profile")
+            if profile and (
+                profile.exists()
+                or profile.resolve() == args["output"].resolve()
+                or profile.resolve().is_relative_to(args["model_dir"].resolve())
+            ):
+                raise ValueError("Choose a new profile file outside the model directory")
+            inputs = {
+                key: args.pop(key)
+                for key in ("prompt", "output", "image", "last_image", "model_dir")
+            }
+            refs = args.pop("reference")
+            report = generate(**inputs, references=refs, options=Options(**args))
+            if profile:
+                profile.parent.mkdir(parents=True, exist_ok=True)
+                profile.write_text(json.dumps(report, indent=2) + "\n")
+            print(inputs["output"])
+        else:
+            size = sum(x["size"] for x in required_files(args["workflow"]).values())
+            print(f"{MANIFEST['repo']}@{MANIFEST['revision']}  {size / 2**30:.2f} GiB")
+            if not args.pop("dry_run", False):
+                (download if command == "download" else verify)(args["model_dir"], args["workflow"])
+                print("Verified.")
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"ditjet: {exc}", file=sys.stderr)
+        return 1
+    return 0

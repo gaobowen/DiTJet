@@ -1,0 +1,261 @@
+"""Execute the typed H3 blocks one stage at a time, without a server or graph UI."""
+
+import gc
+import tempfile
+from dataclasses import asdict
+from pathlib import Path
+
+from .checkpoint import MANIFEST, verify
+from .config import Options
+
+
+def _prepare_blocks(blocks, mode, device, scratch):
+    from safetensors.torch import load_file, save_file
+
+    from .quant import quantize
+
+    if mode == "bf16":
+        return
+    for i, block in enumerate(blocks):
+        quantize(block, mode, device)
+        if scratch is not None:
+            # Let the OS reclaim compressed pages rather than swapping anonymous RAM.
+            path = scratch / f"layer-{i}.safetensors"
+            save_file(block.state_dict(), path)
+            block.load_state_dict(load_file(path, backend="mmap"), assign=True)
+
+
+def _condition(pipe, block, state, model, device, opts, stats, scratch, vision):
+    from .memory import stream_blocks
+    from .models import CpuEmbedding
+
+    text = model.model.language_model
+    # H3 reads hidden_states[50] before final norm. Keep a following layer so
+    # Transformers still returns the unnormalized state at index 50.
+    text.layers = text.layers[: pipe.text_encoder_layer + 1]
+    text.embed_tokens = CpuEmbedding(text.embed_tokens)
+    text.rotary_emb.to(device)
+    text.norm.to(device)
+    if vision:
+        model.model.visual.to(device)
+    # The conditioner runs once, so converting it on every request can dominate
+    # the time and host memory needed to stream the original BF16 weights.
+    _prepare_blocks(text.layers, opts.text_quantization, device, scratch)
+    pipe.text_encoder = model
+    try:
+        with stream_blocks(text.layers, device, opts, stats):
+            block(pipe, state)
+    finally:
+        pipe.text_encoder = None
+
+
+def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
+    from .memory import stream_blocks
+    from .models import ChunkedFF, cache_adaln
+
+    # Stream refiner layers as well. They account for ~1.4 GiB in bfloat16.
+    if opts.adaln_cache:
+        stats["adaln_saved_bytes"] = cache_adaln(model, state.get("row_timestep_plan"), device)
+    blocks = model.transformer_blocks
+    for layer in blocks:
+        layer.ff = ChunkedFF(layer.ff)
+    _prepare_blocks(blocks, opts.quantization, device, scratch)
+    for key, module in model.named_children():
+        if key not in ("transformer_blocks", "token_refiner"):
+            module.to(device)
+    model.token_refiner.final_norm.to(device)
+    setattr(pipe, name, model)
+    try:
+        with stream_blocks([*model.token_refiner.refiner_blocks, *blocks], device, opts, stats):
+            block(pipe, state)
+    finally:
+        setattr(pipe, name, None)
+
+
+def _decode_video(pipe, block, state, vae, device, opts, stats):
+    # H3 VAE weights are FP32. Keep normalization and the residual stream in
+    # FP32 while reducing the dense decoder stack to BF16.
+    import torch
+    from torch import nn
+
+    from .memory import stream_blocks
+
+    decoder = vae.decoder
+    for layer in decoder.transformer_blocks:
+        for module in layer.modules():
+            if isinstance(module, nn.Linear):
+                module.to(dtype=torch.bfloat16)
+    vae.post_quant_conv.to(device)
+    decoder.register_tokens.data = decoder.register_tokens.data.to(device)
+    for key, module in decoder.named_children():
+        if key != "transformer_blocks":
+            module.to(device)
+    vae.enable_tiling(tile_sample_min_height=opts.tile, tile_sample_min_width=opts.tile)
+    pipe.vae = vae
+    try:
+        with stream_blocks(decoder.transformer_blocks, device, opts, stats):
+            block(pipe, state)
+    finally:
+        pipe.vae = None
+
+
+def _run(pipe, state, workflow, load, opts, report):
+    from .memory import stage
+
+    device = pipe._execution_device
+    transformer = "transformer_ref" if workflow == "ref2va" else "transformer"
+    if workflow == "ref2va" and opts.reference_image_short_edge is not None:
+        pipe.register_to_config(reference_image_short_edge=opts.reference_image_short_edge)
+    for name, block in pipe.blocks.sub_blocks.items():
+        with stage(name, report, device) as stats:
+            if name in ("text_encoder", "denoise.denoise"):
+                with tempfile.TemporaryDirectory(dir=opts.scratch) as tmp:
+                    scratch = Path(tmp) if opts.scratch else None
+                    if name == "text_encoder":
+                        _condition(
+                            pipe,
+                            block,
+                            state,
+                            load(name),
+                            device,
+                            opts,
+                            stats,
+                            scratch,
+                            workflow != "t2va",
+                        )
+                    else:
+                        _denoise(
+                            pipe,
+                            block,
+                            state,
+                            load(transformer),
+                            device,
+                            opts,
+                            stats,
+                            scratch,
+                            transformer,
+                        )
+                    gc.collect()
+            elif name == "vae_encoder":
+                pipe.vae = load("vae")
+                pipe.vae.enable_tiling(
+                    tile_sample_min_height=opts.tile, tile_sample_min_width=opts.tile
+                )
+                pipe.vae.encoder.to(device)
+                pipe.vae.quant_conv.to(device)
+                if workflow == "ref2va":
+                    pipe.audio_vae = load("audio_vae").to(device)
+                try:
+                    block(pipe, state)
+                finally:
+                    pipe.vae = pipe.audio_vae = None
+            elif name == "decode.video":
+                _decode_video(pipe, block, state, load("vae"), device, opts, stats)
+            elif name == "decode.audio":
+                pipe.audio_vae = load("audio_vae").to(device)
+                try:
+                    block(pipe, state)
+                finally:
+                    pipe.audio_vae = None
+            else:
+                block(pipe, state)
+    return state
+
+
+def _state(prompt, opts, image=None, last_image=None, references=()):
+    import torch
+    from diffusers.modular_pipelines.minimax_h3 import (
+        MiniMaxH3AudioReference,
+        MiniMaxH3ImageReference,
+        MiniMaxH3VideoReference,
+    )
+    from diffusers.modular_pipelines.modular_pipeline import PipelineState
+    from PIL import Image
+
+    if not prompt.strip():
+        raise ValueError("A non-empty prompt is required")
+    if references and (image or last_image):
+        raise ValueError("Use keyframes or references separately")
+    state = PipelineState()
+    state.set("prompt", prompt)
+    state.set("height", opts.height)
+    state.set("width", opts.width)
+    state.set("num_frames", opts.aligned_frames)
+    state.set("num_inference_steps", opts.steps)
+    state.set("generator", torch.Generator(device="cpu").manual_seed(opts.seed))
+    state.set("output_type", "pil")
+    for key, path in (("image", image), ("last_image", last_image)):
+        if path:
+            with Image.open(path) as frame:
+                state.set(key, frame.convert("RGB"))
+    if references:
+        types = {
+            "image": MiniMaxH3ImageReference,
+            "video": MiniMaxH3VideoReference,
+            "audio": MiniMaxH3AudioReference,
+        }
+        media = []
+        for entry in references:
+            kind, _, path = entry.partition("=")
+            if kind not in types or not Path(path).is_file():
+                raise ValueError("Reference must be image=FILE, video=FILE or audio=FILE")
+            media.append(types[kind].from_file(Path(path).resolve()))
+        state.set("references", media)
+    return state
+
+
+def _export(state, output):
+    from diffusers.utils.export_utils import encode_video
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        path = Path(tmp) / "result.mp4"
+        encode_video(
+            state.get("videos")[0],
+            fps=24,
+            output_path=str(path),
+            audio=state.get("audio")[0].cpu(),
+            audio_sample_rate=state.get("sampling_rate"),
+        )
+        path.replace(output)
+
+
+def generate(
+    model_dir, prompt, output, *, options=None, image=None, last_image=None, references=()
+):
+    """Generate one local MP4 and return a JSON-serializable execution report."""
+    import torch
+
+    from .memory import stage
+    from .models import build_pipeline, load_module
+
+    opts = options or Options()
+    root, output = Path(model_dir).resolve(), Path(output).resolve()
+    if output.suffix.lower() != ".mp4" or output.is_relative_to(root):
+        raise ValueError("Choose a .mp4 output outside the model directory")
+    if output.exists():
+        raise FileExistsError(output)
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
+        raise RuntimeError("H3 requires a CUDA PyTorch build with BF16 support (Ampere or newer)")
+    device = torch.device("cuda", torch.cuda.current_device())
+    workflow = "ref2va" if references else "fl2va" if image or last_image else "t2va"
+    report = {
+        "workflow": workflow,
+        "revision": MANIFEST["revision"],
+        "device": torch.cuda.get_device_name(),
+        "options": {**asdict(opts), "scratch": str(opts.scratch) if opts.scratch else None},
+        "frames": opts.aligned_frames,
+        "stages": {},
+    }
+    stages = report["stages"]
+    if opts.scratch:
+        Path(opts.scratch).mkdir(parents=True, exist_ok=True)
+    with torch.inference_mode():
+        state = _state(prompt, opts, image, last_image, references)
+        with stage("verify", stages, device):
+            verify(root, workflow)
+        pipe = build_pipeline(root, workflow, device)
+        _run(pipe, state, workflow, lambda name: load_module(root / name), opts, stages)
+        with stage("export", stages, device):
+            _export(state, output)
+    return report
