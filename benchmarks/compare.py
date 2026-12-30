@@ -8,7 +8,15 @@ from pathlib import Path
 
 
 def settings(
-    report, *, p0=False, mixed=False, features=False, guard=False, tokens=False, history=False
+    report,
+    *,
+    p0=False,
+    mixed=False,
+    features=False,
+    guard=False,
+    tokens=False,
+    history=False,
+    transport=False,
 ):
     inputs = report.get("input_sha256", [])
     if report["workflow"] != "t2va" and not inputs:
@@ -16,6 +24,18 @@ def settings(
     options = dict(report["options"])
     options.setdefault("token_recompute", False)
     options.setdefault("token_history", "bf16" if options["token_recompute"] else None)
+    for key in ("compact_weights", "detail_guard"):
+        options.setdefault(key, False)
+    if transport:
+        if (
+            any((p0, mixed, features, guard, tokens, history))
+            or options["token_history"] != "int8"
+            or not options["token_recompute"]
+            or not options.get("motion_guard")
+        ):
+            raise ValueError("Compare transport independently at fixed INT8 token history")
+        options.pop("compact_weights")
+        options.pop("detail_guard")
     if history:
         if (
             p0
@@ -73,7 +93,7 @@ def settings(
         for key in ("qkv_chunk", "ref_kv_blocks", "ref_kv_interval", "text_quantization"):
             options.pop(key, None)
     options.pop("fused_rope", None)
-    if guard or tokens or history:
+    if guard or tokens or history or transport:
         if not options.get("feature_threshold"):
             raise ValueError("Motion comparison requires enabled feature reuse")
         for key in ("int8_kernel", "fused_rope"):
@@ -128,6 +148,9 @@ def summarize(path, report):
         "token_recompute": opts.get("token_recompute", False),
         "token_history": opts.get("token_history", "bf16" if opts.get("token_recompute") else None),
         "cross_group_prefetches": denoise.get("cross_group_prefetches", 0),
+        "compact_weights": opts.get("compact_weights", False),
+        "detail_guard": opts.get("detail_guard", False),
+        "transport": denoise.get("compact_weights"),
         "motion_guard": opts.get("motion_guard", False),
         "fast_ffn": denoise.get("fast_ffn"),
         "fast_attention": denoise.get("fast_attention"),
@@ -177,7 +200,15 @@ def summarize(path, report):
 
 
 def compare(
-    paths, *, p0=False, mixed=False, features=False, guard=False, tokens=False, history=False
+    paths,
+    *,
+    p0=False,
+    mixed=False,
+    features=False,
+    guard=False,
+    tokens=False,
+    history=False,
+    transport=False,
 ):
     reports = [json.loads(p.read_text()) for p in paths]
     flags = {
@@ -187,6 +218,7 @@ def compare(
         "guard": guard,
         "tokens": tokens,
         "history": history,
+        "transport": transport,
     }
     common = settings(reports[0], **flags)
     if any(settings(r, **flags) != common for r in reports[1:]):
@@ -250,6 +282,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Compare compact and full token history at fixed motion settings",
     )
+    parser.add_argument(
+        "--transport",
+        action="store_true",
+        help="Compare compact weight transfers and detail protection with matched INT8 history",
+    )
     args = parser.parse_args()
     print(
         json.dumps(
@@ -261,6 +298,7 @@ if __name__ == "__main__":
                 guard=args.motion_guard,
                 tokens=args.token_recompute,
                 history=args.token_history,
+                transport=args.transport,
             ),
             indent=2,
         )

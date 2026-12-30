@@ -370,6 +370,47 @@ video and total query counts. Layer call counts include these updates.
 See the [cache comparison](benchmarks/references/README.md#compressed-activation-history)
 and [original selective results](benchmarks/references/README.md#selective-token-recomputation).
 
+### Compact weight transfers and local detail
+
+Add `--compact-weights` to both prequantization and generation to
+reduce repeated PCIe uploads of original H3 INT8 or mixed INT4 weights.
+The option uses a separate versioned cache. An initial run can convert
+verified ordinary packs in the same cache directory. Keep enough space
+for both sets. Text, VAE, AdaLN and reference KV precision are unchanged.
+Use the default `auto` kernel or select `fused` or `torch`. The direct
+`gemm` kernel requires ordinary weight packs.
+
+* An INT8 code in −63…63 uses seven bits. Other values go into a byte
+  stream with a starting offset every 512 weights. A matrix keeps its
+  original representation if packing would expand it. The CUDA kernel
+  decodes escapes while expanding weights for BF16 multiplication.
+* For INT4, the stored 16-bit index identifies the FP32 exponent and
+  a shared rounding interval for products with 1, 3, 5 and 7. Products
+  with 2, 4 and 6 follow by power-of-two scaling. The original FP32
+  scales can change within an interval. Every resulting BF16 weight
+  stays identical. Scales outside the supported range retain FP32.
+* Use `--joint-kv` for placement based on the actual compressed layer
+  sizes, reserving KV and swap slots and prioritizing always-used layers.
+  `stages.denoise.denoise.compact_weights` counts packed projections
+  and bytes saved in one copy. `swap_h2d_bytes` records actual repeated
+  uploads. `resident_upload` covers the one-time resident weights.
+* With compact weights, prefetch, the weight cache and AdaLN caching
+  enabled, CPU validation overlaps the AdaLN projection uploads. The
+  loader snapshots projection names and shapes before scheduling any
+  reads. A missing or invalid pack is rebuilt after AdaLN preparation.
+  Full verification bypasses this overlap. Compare `pack_read_seconds`
+  with the remaining `pack_wait_seconds`. On this path
+  `prepare_seconds` counts the wait and layer installation only.
+
+For RES 20, `--detail-guard` is independent of weight packing. Add it to
+`--feature-threshold 0.12 --motion-guard --token-recompute` to tighten
+the first group's reuse gate when motion is concentrated near a strong
+boundary. This can change the output and increase computation. Multiple
+references keep the existing occlusion policy. No evaluation boxes or
+reference-case names enter the denoiser.
+
+See the [matched tests and hand crops](benchmarks/references/README.md#compact-weight-transport).
+
 ### Sol INT8 video decoding
 
 Select `--video-decoder sol-int8` independently of the denoiser. The

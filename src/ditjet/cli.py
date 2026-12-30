@@ -63,12 +63,22 @@ def main(argv=None):
             p.add_argument("--quantization", choices=("int8", "mixed-int4"), default="int8")
         if command in ("generate", "prequantize"):
             p.add_argument(
+                "--compact-weights",
+                action="store_true",
+                help="Pack W8 codes and W4 scales for BF16 expansion",
+            )
+            p.add_argument(
                 "--int4-edge-blocks",
                 type=int,
                 default=Options.int4_edge_blocks,
                 help="Keep N blocks at each end entirely INT8 in mixed-int4 mode",
             )
     p = commands.choices["generate"]
+    p.add_argument(
+        "--detail-guard",
+        action="store_true",
+        help="Protect small high-motion interactions in RES 20",
+    )
     p.add_argument(
         "--joint-kv", action="store_true", help="Plan reference KV and resident weights together"
     )
@@ -180,6 +190,7 @@ def main(argv=None):
                         args["workflow"],
                         quantization=args["quantization"],
                         int4_edge_blocks=args["int4_edge_blocks"],
+                        compact_weights=args["compact_weights"],
                     ),
                     indent=2,
                 )

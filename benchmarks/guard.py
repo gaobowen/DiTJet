@@ -21,6 +21,44 @@ def region(video, case):
     return video[start - 1 : end, :, y0:y1, x0:x1]
 
 
+# Wrist/finger centers marked on the 7 GiB no-reuse control, every eight
+# frames starting at frame 1. Interpolate the same 64 x 64 crop for all runs.
+GRIP = (
+    (203, 249),
+    (203, 249),
+    (205, 214),
+    (208, 166),
+    (214, 141),
+    (215, 134),
+    (217, 128),
+    (217, 120),
+    (217, 119),
+    (216, 130),
+    (214, 147),
+    (208, 201),
+    (205, 243),
+    (204, 249),
+    (204, 249),
+    (204, 249),
+)
+
+
+def grip_boxes():
+    boxes = []
+    for frame in range(124):
+        i, f = divmod(frame, 8)
+        a, b = GRIP[i], GRIP[min(i + 1, len(GRIP) - 1)]
+        x, y = (round((u * (8 - f) + v * f) / 8) for u, v in zip(a, b, strict=True))
+        boxes.append((x - 32, y - 32, x + 32, y + 32))
+    return boxes
+
+
+def grip_crop(video):
+    return torch.stack(
+        [img[:, y0:y1, x0:x1] for img, (x0, y0, x1, y1) in zip(video, grip_boxes(), strict=True)]
+    )
+
+
 def measurements(video, reference, ssim):
     """Per-frame RGB similarity and error in signed consecutive frame differences."""
     if video.shape != reference.shape or len(video) < 2:
@@ -49,6 +87,9 @@ def check_inputs(profiles, case, uuid):
 
     tokens = profiles[2]["options"].get("token_recompute", False)
     history = profiles[1]["options"].get("token_recompute", False)
+    transport = profiles[2]["options"].get("compact_weights", False) or profiles[2]["options"].get(
+        "detail_guard", False
+    )
     common = None
     for i, p in enumerate(profiles):
         check_profile(case, p)
@@ -57,8 +98,13 @@ def check_inputs(profiles, case, uuid):
         threshold = opts.pop("feature_threshold", 0)
         selective = opts.pop("token_recompute", False)
         codec = opts.pop("token_history", "bf16" if selective else None)
-        if history and (not tokens or codec != (None, "bf16", "int8")[i]):
-            raise ValueError("Expected full, BF16 token history and INT8 token history")
+        compact = opts.pop("compact_weights", False)
+        detail = opts.pop("detail_guard", False)
+        if (compact or detail) and (i != 2 or not history):
+            raise ValueError("Expected transport/detail changes only on the selective candidate")
+        expected = (None, "int8" if transport else "bf16", "int8")
+        if history and (not tokens or codec != expected[i]):
+            raise ValueError("Expected matching selective policies and a no-reuse reference")
         if (
             selective != (tokens and (i == 2 or (history and i == 1)))
             or guard != (i == 2 or (tokens and i == 1))
@@ -117,7 +163,10 @@ def evaluate(videos, case):
                 "focus": measurements(region(clip, case), region(ref, case), ssim),
             }
         )
+        if case == "person":
+            runs[-1]["grip"] = measurements(grip_crop(clip), grip_crop(ref), ssim)
     return {
+        "grip_xyxy": grip_boxes() if case == "person" else None,
         "reference": files[0],
         "gpu_uuid": uuid,
         "case": case,

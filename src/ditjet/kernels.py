@@ -16,7 +16,9 @@ def _unpack_pairs(pair):
 
 
 @triton.jit
-def _expand4(W, S, Y, K: tl.constexpr, PAD: tl.constexpr, GROUP: tl.constexpr, BLOCK: tl.constexpr):
+def _expand4(
+    W, S, Y, LUT, K: tl.constexpr, PAD: tl.constexpr, GROUP: tl.constexpr, BLOCK: tl.constexpr
+):
     # One vector load per pair and one scale per group. H3 matrices need no tail masks.
     row = tl.program_id(0)
     begin = tl.program_id(1) * BLOCK
@@ -25,6 +27,8 @@ def _expand4(W, S, Y, K: tl.constexpr, PAD: tl.constexpr, GROUP: tl.constexpr, B
     delta = tl.reshape(_unpack_pairs(pair), (BLOCK // GROUP, GROUP))
     g = begin // GROUP + tl.arange(0, BLOCK // GROUP)
     scale = tl.load(S + row * (PAD // GROUP) + g, mask=g < PAD // GROUP, other=0.0)
+    if LUT is not None:
+        scale = tl.load(LUT + scale.to(tl.int32) + 32768)
     w = tl.reshape(delta.to(tl.float32) * scale[:, None], (BLOCK,))
     out = begin + tl.arange(0, BLOCK)
     tl.store(Y + row * K + out, w, mask=out < K)
@@ -36,7 +40,12 @@ def expand4(packed, scale, k):
     if 2 * p != triton.cdiv(k, INT4_GROUP) * INT4_GROUP or scale.shape != (n, 2 * p // INT4_GROUP):
         raise ValueError("Invalid INT4 tensor shapes")
     out = torch.empty((n, k), device=packed.device, dtype=torch.bfloat16)
-    _expand4[(n, triton.cdiv(k, 1024))](packed, scale, out, k, p * 2, INT4_GROUP, 1024)
+    lut = None
+    if scale.dtype == torch.int16:
+        from .transport import scale_table
+
+        lut = scale_table(packed.device)
+    _expand4[(n, triton.cdiv(k, 1024))](packed, scale, out, lut, k, p * 2, INT4_GROUP, 1024)
     return out
 
 
@@ -387,3 +396,36 @@ def unpack_history(codes, peaks, groups):
     _history[(triton.cdiv(len(peaks), 8),)](
         groups, codes, peaks, len(peaks), False, groups.shape[1], 8
     )
+
+
+@triton.jit
+def _expand_escaped(W, S, Y, NTAIL, K: tl.constexpr, N: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    # The final byte may straddle the index table. Its upper bits are masked.
+    byte = (idx // 8) * 7 + ((idx % 8) * 7 // 8)
+    bits = tl.load(W + byte).to(tl.int32) | (tl.load(W + byte + 1).to(tl.int32) << 8)
+    code = (bits >> ((idx % 8) * 7 % 8)) & 127
+    escaped = code == 127
+    rank = tl.cumsum(escaped.to(tl.int32), axis=0)
+    table: tl.constexpr = N // 8 * 7
+    start = tl.load((W + table).to(tl.pointer_type(tl.int32)) + pid)
+    tail: tl.constexpr = table + N // BLOCK * 4
+    pos = start + rank - 1
+    # Never trust an out-of-range index in a file-backed cache.
+    extra = tl.load(W + tail + pos, mask=escaped & (pos >= 0) & (pos < NTAIL), other=0)
+    q = tl.where(escaped, extra.to(tl.int8, bitcast=True).to(tl.int32), code - 63)
+    scale = tl.load(S + idx // K).to(tl.bfloat16).to(tl.float32)
+    tl.store(Y + idx, q.to(tl.float32) * scale)
+
+
+def expand_escaped(packed, scale, k):
+    from .transport import TILE
+
+    n = len(scale) * k
+    tail = packed.numel() - (n // 8 * 7 + n // TILE * 4)
+    if tail < 0 or n % TILE or packed.dtype != torch.uint8:
+        raise ValueError("Invalid compact W8 weight")
+    out = torch.empty((len(scale), k), device=packed.device, dtype=torch.bfloat16)
+    _expand_escaped[(n // TILE,)](packed, scale, out, tail, k, n, TILE)
+    return out

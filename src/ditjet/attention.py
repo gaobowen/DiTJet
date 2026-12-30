@@ -183,17 +183,24 @@ def configure_attention(blocks, state, opts, device, stats, plan):
         dtype = state.get("prompt_embeds").dtype
         unit = 2 * count * attn.inner_dim * dtype.itemsize
     if opts.joint_kv and device.type == "cuda":
-        from .memory import block_bytes, plan_joint, weight_budget
+        from .memory import block_bytes, plan_compact, plan_joint, weight_budget
 
         # The residual is already allocated. The range wrapper may also
         # retain its BF16 input while inner blocks execute.
         headroom = stats.get("features", {}).get("input_bytes", 0)
-        placement = plan_joint(
+        planner = plan_joint
+        extra = {}
+        if opts.compact_weights:
+            planner = plan_compact
+            if "features" in stats:
+                extra["span"] = (stats["features"]["first"], stats["features"]["stop"])
+        placement = planner(
             [block_bytes(b) for b in blocks],
             weight_budget(opts) - headroom,
             opts.prefetch,
             depth,
             unit,
+            **extra,
         )
         depth = placement.kv_blocks
     if opts.ref_kv_blocks:

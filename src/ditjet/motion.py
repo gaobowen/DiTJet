@@ -69,6 +69,10 @@ def dynamic_threshold(base, depth, step, risk):
     return base * (1.0, 0.90, 0.70)[depth] * phase / (1.0 + 0.5 * risk)
 
 
+def concentrated(motion):
+    return motion["boundary"] >= 1 and motion["local_motion"] >= 1.9 * motion["mean_motion"]
+
+
 class MotionGuard:
     """Share the motion map across gates, but measure drift at each depth."""
 
@@ -81,6 +85,7 @@ class MotionGuard:
         self.motion = stats["motion"] = {}
         stats["grid"] = list(grid)
         self.active = None
+        self.detail = False
         self.upstream = 0.0
 
     def sample(self, x):
@@ -94,6 +99,12 @@ class MotionGuard:
             self.upstream = 0.0
         risk = self.motion[key]["risk"]
         limit = dynamic_threshold(base, depth, step, risk)
+        # Fast movement relative to the rest of the scene and a strong
+        # boundary together indicate a small interactive foreground object.
+        # Protect its layout before responding to finer local fluctuations.
+        protect = self.detail and depth == 0 and concentrated(self.motion[key])
+        if protect:
+            limit *= 0.9
         now = current[self.active].float()
         old = previous[self.active].float()
         relative = (now - old).abs().mean(-1) / old.abs().mean(-1).clamp_min(1e-6)
@@ -120,4 +131,6 @@ class MotionGuard:
             "upstream_floor": floor,
             "reason": reason,
         }
+        if protect:
+            stats["decisions"][key]["protect_detail"] = True
         return reason == "reuse"

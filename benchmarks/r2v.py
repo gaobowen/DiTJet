@@ -51,6 +51,8 @@ def run(args):
         motion_guard=args.motion_guard,
         token_recompute=args.token_recompute,
         token_history=args.token_history,
+        compact_weights=args.compact_weights,
+        detail_guard=args.detail_guard,
         fast_ffn=args.fast_ffn,
         fast_attention=args.fast_attention,
         int8_kernel=args.int8_kernel,
@@ -143,6 +145,8 @@ def parse_args(argv=None):
     parser.add_argument("--quantization", choices=DIT_MODES, default=Options.quantization)
     parser.add_argument("--int4-edge-blocks", type=int, default=Options.int4_edge_blocks)
     parser.add_argument("--joint-kv", action="store_true")
+    parser.add_argument("--compact-weights", action="store_true")
+    parser.add_argument("--detail-guard", action="store_true")
     parser.add_argument(
         "--feature-threshold",
         type=float,

@@ -125,6 +125,52 @@ def plan_joint(sizes, budget, prefetch, requested, bytes_per_kv):
     )
 
 
+def plan_compact(sizes, budget, prefetch, requested, bytes_per_kv, span=None):
+    """Pack uneven transport blocks without displacing the active KV prefix.
+
+    Each possible slot size forces all larger blocks to stay resident.
+    Fill the remaining space with always-called layers before gated ones.
+    """
+    if not sizes or sum(sizes) <= budget or max(sizes) > budget:
+        return plan_joint(sizes, budget, prefetch, requested, bytes_per_kv)
+    if not 0 <= requested <= len(sizes) or (requested and bytes_per_kv <= 0):
+        raise ValueError("Invalid joint KV request")
+
+    def hot(i):
+        return span is None or not span[0] <= i < span[1]
+
+    order = sorted(range(len(sizes)), key=lambda i: (hot(i), sizes[i]), reverse=True)
+    for slots in (2, 1) if prefetch else (1,):
+        choices = []
+        for limit in set(sizes):
+            resident = {i for i, size in enumerate(sizes) if size > limit}
+            left = budget - slots * limit - sum(sizes[i] for i in resident)
+            if left < 0:
+                continue
+            count = min(requested, left // max(1, bytes_per_kv))
+            left -= count * bytes_per_kv
+            for i in order:
+                if i not in resident and sizes[i] <= left:
+                    resident.add(i)
+                    left -= sizes[i]
+            # Middle groups can skip up to five out of twenty passes.
+            benefit = sum(sizes[i] * (4 if hot(i) else 3) for i in resident)
+            choices.append((count, benefit, -limit, tuple(sorted(resident))))
+        if choices:
+            count, _, neg, indices = max(choices)
+            return Plan(
+                len(indices),
+                len(sizes) - len(indices),
+                slots,
+                -neg,
+                budget,
+                indices,
+                count,
+                count * bytes_per_kv,
+            )
+    raise AssertionError("One slot must fit the largest block")
+
+
 def weight_budget(options, reserve=None):
     torch.cuda.empty_cache()
     free, _ = available_bytes()

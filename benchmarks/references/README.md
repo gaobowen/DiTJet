@@ -890,3 +890,177 @@ pairs crossing an interval boundary.
 The person and market region SSIM declined slightly. The right flower
 stall's DINOv2 score fell from 0.8048 to 0.7820 despite the increase in
 whole-image market similarity. Both policies showed 10 of 12 events.
+
+## Compact weight transport
+
+Use the same GPU isolation, hardware, caches and reference setup as
+[the previous test](#compressed-activation-history). The baseline is
+commit `7a696c7`. To repeat the test on the new version, omit both
+new switches for the baseline. Each timing includes warm file checks,
+encoding, generation, decoding and export. It excludes Python startup,
+pack construction and scoring. Use fresh output names.
+
+```bash
+ditjet prequantize --workflow ref2va --quantization mixed-int4 \
+  --int4-edge-blocks 4 --int8-cache .ditjet/int8-cache --compact-weights
+
+case_name=person
+prefix="outputs/transport-$case_name-7g"
+budget=(--allocator-mib 6528 --vram-mib 6528)
+common=(--recipe r2v --case "$case_name" --quantization mixed-int4
+        --int4-edge-blocks 4 --joint-kv --text-quantization int4
+        --refmod-cache .ditjet/refmod --qkv-chunk 4096
+        --ref-kv-blocks 8 --ref-kv-interval 2 --fast-ffn --fast-attention)
+gate=(--motion-guard --feature-threshold 0.12 --token-recompute --token-history int8)
+run=("${common[@]}" "${budget[@]}" "${gate[@]}")
+python benchmarks/r2v.py "${run[@]}" --output "$prefix-before.mp4"
+python benchmarks/r2v.py "${run[@]}" --compact-weights --detail-guard --output "$prefix-after.mp4"
+python benchmarks/compare.py --transport "$prefix-before.json" "$prefix-after.json"
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" --output "$prefix-full.mp4"
+clips=("$prefix-before.mp4" "$prefix-after.mp4")
+python benchmarks/guard.py --case "$case_name" "$prefix-full.mp4" "${clips[@]}" --output "$prefix-guard.json"
+python benchmarks/quality.py --case "$case_name" "${clips[@]}" --output "$prefix-quality.json"
+python benchmarks/motion.py "${clips[@]}" --output "$prefix-flow.json"
+```
+
+Repeat with `market` and `pair`. Change the output prefix and set
+`budget=(--vram-mib 40960)` for uncapped runs. The independent weight
+control adds only `--compact-weights` to the baseline. Record visible
+events per unique MP4 as described in the [event rubric](#reading-scores)
+and validate the frame ranges with `benchmarks/events.py`. The command
+examples use the default cache paths. Use the same RefMod directory for
+both sides when reusing earlier cached reference encodings.
+
+### Measurements on A100
+
+Each row is one matched pair in the order baseline → compact transfers with detail protection. All runs
+used physical GPU 4 on one A100 PCIe 40 GB with warm caches. The
+7 GiB target used a 6,528 MiB allocator limit and the same placement
+budget. Peak denotes 500 ms device samples. Sub-sample peaks can be
+higher. Open uses a 40,960 MiB placement budget with no allocator cap.
+
+| Case | Budget | Total seconds | Change | Denoise seconds | Peak MiB | Denoise swap GiB | Layer calls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | 7 GiB | 58.26 → 57.56 | -1.2% | 41.41 → 41.01 | 6869 → 7011 | 182.71 → 163.72 | 910 → 924 |
+| person | Open | 60.03 → 61.06 | +1.7% | 41.50 → 41.89 | 17157 → 16269 | 0.00 → 0.00 | 910 → 924 |
+| market | 7 GiB | 55.40 → 54.26 | -2.1% | 38.30 → 36.93 | 6867 → 7009 | 159.41 → 139.38 | 822 → 822 |
+| market | Open | 57.30 → 56.78 | -0.9% | 38.77 → 37.60 | 17139 → 16269 | 0.00 → 0.00 | 822 → 822 |
+| pair | 7 GiB | 61.80 → 61.79 | -0.02% | 44.97 → 43.61 | 7023 → 7023 | 169.47 → 152.42 | 860 → 860 |
+| pair | Open | 64.15 → 63.95 | -0.3% | 45.48 → 44.48 | 17387 → 17003 | 0.00 → 0.00 | 860 → 860 |
+
+Both variants used selective token recomputation. The table counts
+layer snapshots over all five opportunities, including unused captures.
+The two transfer columns cover history only in the capped case. Both
+versions kept history on the GPU without the cap.
+
+| Case | Saved layers | Partial calls | D2H GiB | H2D GiB | Resident layers (7 GiB) | Queries across main layers |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | 60 → 24 | 36 → 0 | 1.63 → 0.65 | 0.98 → 0.00 | 11 → 13 | 5,954,926 → 6,226,836 |
+| market | 24 → 24 | 12 → 12 | 0.65 → 0.65 | 0.33 → 0.33 | 11 → 13 | 5,489,850 → 5,489,850 |
+| pair | 48 → 48 | 12 → 12 | 1.30 → 1.30 | 0.33 → 0.33 | 11 → 12 | 6,545,980 → 6,545,980 |
+
+Each version's MP4 hashes matched between budgets. We reused the three
+previously verified no-reuse videos generated under the 7 GiB budget and compared
+them against both versions in that budget. Scores apply to the identical
+uncapped outputs too.
+
+| Case | Whole SSIM | Region SSIM | Region SSIM P05 | Temporal MAE | Temporal error P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| person | 0.9657 → 0.9681 | 0.9400 → 0.9474 | 0.9222 → 0.9359 | 2.3677 → 2.1402 | 4.2194 → 3.5850 |
+| market | 0.9396 → 0.9396 | 0.9310 → 0.9310 | 0.9221 → 0.9221 | 2.2659 → 2.2659 | 5.6330 → 5.6330 |
+| pair | 0.9412 → 0.9412 | 0.9361 → 0.9361 | 0.9182 → 0.9182 | 2.7600 → 2.7600 | 4.6358 → 4.6358 |
+
+DINOv2 scores use center crops and, where applicable, detected face
+crops on common frames only. RAFT warp MAE measures errors between
+neighbouring frames in the same clip. It is independent of the separate
+no-reuse comparison above.
+
+| Case | MUSIQ | Person | Market | Shared face | Visible events / 4 | Warp MAE | Residual px/frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | 74.17 → 74.16 | 0.7613 → 0.7632 | — | 0.4943 → 0.4980 (124) | 3 → 3 | 0.709 → 0.716 | 0.141 → 0.140 |
+| market | 69.09 → 69.09 | — | 0.9362 → 0.9362 | — | 3 → 3 | 1.229 → 1.229 | 0.015 → 0.015 |
+| pair | 69.17 → 69.17 | 0.1120 → 0.1120 | 0.7992 → 0.7992 | 0.4061 → 0.4061 (96) | 4 → 4 | 1.482 → 1.482 | 0.327 → 0.327 |
+
+Event spans are one-based and inclusive. A dash means the action was
+absent or could not be confirmed from the rendered frames.
+
+| Case | Event | Baseline | Candidate |
+| --- | --- | ---: | ---: |
+| person | grasp | — | — |
+| person | lift | 12–28 | 12–28 |
+| person | sip | 33–78 | 33–78 |
+| person | return | 96–114 | 97–114 |
+| market | pedal | 3–42 | 3–42 |
+| market | depth | 1–101 | 1–101 |
+| market | walk | 3–48 | 3–48 |
+| market | occlusion | — | — |
+| pair | approach | 1–38 | 1–38 |
+| pair | turn | 33–61 | 33–61 |
+| pair | return | 67–92 | 67–92 |
+| pair | occlusion | 35–103 | 35–103 |
+
+### Transfer accounting and overlap
+
+The model check expanded every one of the 216 INT8 and 84 INT4
+projections on the same GPU and compared the BF16 matrices element
+by element. They matched exactly. Converting an existing plain cache
+to the additional compact packs took 26.85 s and used 12.92 GiB on disk.
+CUDA event time for repeated uploads overlaps layer computation.
+
+| Average of three clips | Original | Compact transfers and detail protection |
+| --- | ---: | ---: |
+| Repeated 7 GiB uploads, GiB | 170.53 | 151.84 |
+| Repeated 7 GiB copy time, s | 14.95 | 13.30 |
+| 7 GiB uploads plus history, GiB | 200.17 | 180.90 |
+| Uncapped main layer upload, GiB | 13.99 | 12.92 |
+| Uncapped repeated uploads, GiB | 0.00 | 0.00 |
+
+The combined row counts resident and swapped main weights, AdaLN
+projection uploads and both directions of activation traffic. It
+excludes other model stages and small auxiliary tensors. Replacing
+only the encoded layer sizes at the original call counts and placement
+accounts for 12.24 GiB less repeated traffic. Substituting the new
+resident sets then saved 7.53 GiB. Changed call counts added back
+1.07 GiB on average. The decomposition depends on the substitution order.
+
+At 7 GiB mean denoising time was 41.56 → 40.52 s
+and total time was 58.49 → 57.87 s. Uncapped, the
+corresponding figures were 41.92 → 41.33 s and
+60.49 → 60.60 s. In a separate six-run check, the same
+compact packs and detail gate with sequential validation took
+59.76 s at 7 GiB and 61.89 s uncapped on average. Overlapping validation
+with AdaLN uploads produced byte-identical clips in every case.
+Each configuration was measured once per seed. Small changes in wall
+time may be within run-to-run variation.
+
+### Detail protection and visible contact
+
+On the person case at 7 GiB, the extra run with only compact weights
+and overlapped loading took 58.20 s and transferred
+160.51 GiB of swapped main weights. This output
+matched the baseline MP4 exactly. Adding the detail gate changed
+denoising from 40.49 to 41.01 s, with
+163.72 GiB transferred. Passes 6 and 8 refreshed
+the first group in full. The two other groups measured the new inputs
+and refreshed as well. The person case did more work to protect contact.
+
+The original fixed hand-and-cup region is unchanged. The additional
+64 × 64 grip region follows hand centers annotated on the no-reuse
+control at frames 1, 9, …, 121, with linear interpolation. The last
+three frames use the final center. Both versions use exactly the same
+trajectory. It is an evaluation crop only. Temporal comparisons within
+each phase exclude crossing pairs.
+
+| Phase | Frames | Grip SSIM | P05 | Temporal MAE |
+| --- | ---: | ---: | ---: | ---: |
+| Hold | 1–11 | 0.9502 → 0.9542 | 0.9472 → 0.9478 | 2.9364 → 2.7623 |
+| Lift | 12–32 | 0.9474 → 0.9509 | 0.9339 → 0.9379 | 6.2321 → 6.0297 |
+| Sip | 33–78 | 0.9471 → 0.9523 | 0.9320 → 0.9297 | 4.0580 → 3.9173 |
+| Lower | 79–105 | 0.8690 → 0.9312 | 0.8215 → 0.9101 | 8.6800 → 6.6778 |
+| Release | 106–124 | 0.8787 → 0.9419 | 0.8061 → 0.9160 | 4.4553 → 2.9707 |
+| Full clip | 1–124 | 0.9200 → 0.9460 | 0.8416 → 0.9196 | 5.3819 → 4.6360 |
+
+The market and two-reference outputs each matched their baseline
+MP4s byte for byte. The shoulder occlusion retained 0.9361 region
+SSIM and 2.7600 temporal MAE. The events measure visible prompt
+completion. They cannot establish a hidden object's physical path.

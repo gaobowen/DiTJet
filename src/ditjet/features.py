@@ -107,6 +107,8 @@ class ResidualRange(nn.Module):
                         wide = cache is not None and cache.report["multi_reference"]
                         if kwargs or len(args) != 3:
                             decision["fallback"] = "unsupported block arguments"
+                        elif decision.get("protect_detail"):
+                            decision["fallback"] = "fine motion boundary"
                         elif wide and decision["reason"] == "local":
                             decision["fallback"] = "multi-reference local drift"
                         elif cache is not None and not cache.matches(self.depth, step + 1):
@@ -221,6 +223,12 @@ def prepare_reuse(model, state, opts, stats, *, scheduler=None):
     )
     video = state.get("video_indices")[state.get("num_condition_video_rows", 0) :]
     guard = MotionGuard(scheduler, grid, video, info)
+    # Multi-reference inputs retain their occlusion policy and halo.
+    if (
+        opts.detail_guard
+        and len(state.get("normalized_references") or state.get("references") or ()) <= 1
+    ):
+        guard.detail = True
     # H3 normally has 38 eligible layers. Keep both edge groups symmetric.
     # A deep reference KV prefix can leave fewer than three layers.
     third = (hi - lo) // 3

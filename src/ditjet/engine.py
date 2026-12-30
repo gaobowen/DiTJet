@@ -3,6 +3,7 @@
 import gc
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 
@@ -10,40 +11,78 @@ from .checkpoint import EXPORTS, MANIFEST, SOL, verify
 from .config import FASTH3, Options
 
 
-def _prepare_blocks(blocks, mode, device, scratch, component, opts, stats):
+def _read_packs(layouts, mode, component, opts):
+    """Read and validate CPU data without accessing the live model or CUDA."""
+    from .int8_cache import BlockCache
+
+    start = time.perf_counter()
+    modes = [mode] * len(layouts)
+    if mode == "mixed-int4":
+        edge = opts.int4_edge_blocks
+        if 2 * edge >= len(layouts):
+            raise ValueError("int4_edge_blocks leaves no mixed DiT blocks")
+        modes = [
+            "int8" if i < edge or i >= len(layouts) - edge else mode for i in range(len(layouts))
+        ]
+    compact = opts.compact_weights and component != "text_encoder"
+    entries = [None] * len(layouts)
+    sources = {}
+    caches = {}
+    if opts.int8_cache and mode in ("int8", "int4", "mixed-int4"):
+        for fmt in dict.fromkeys(modes):
+            indices = [i for i, value in enumerate(modes) if value == fmt]
+            cache = BlockCache(
+                opts.int8_cache, component, mode=fmt, rebuild=opts.full_verify, compact=compact
+            )
+            caches[fmt] = cache
+            for i, entry in zip(indices, cache.read_layouts(layouts, indices), strict=True):
+                entries[i] = entry
+            missing = [i for i in indices if entries[i] is None]
+            if compact and missing and not opts.full_verify:
+                plain = BlockCache(opts.int8_cache, component, mode=fmt)
+                sources.update(zip(missing, plain.read_layouts(layouts, missing), strict=True))
+                cache.stats["converted"] = plain.stats["hits"]
+    return modes, entries, sources, caches, time.perf_counter() - start
+
+
+def _prepare_blocks(blocks, mode, device, scratch, component, opts, stats, *, pending=None):
     from safetensors.torch import load_file, save_file
 
-    from .int8_cache import BlockCache
+    from .int8_cache import projection_layouts
     from .quant import PackedLinear, quantize
 
     if mode == "bf16":
         return
     start = time.perf_counter()
-    modes = [mode] * len(blocks)
+    if pending is None:
+        packs = _read_packs(projection_layouts(blocks), mode, component, opts)
+    else:
+        packs = pending.result()
+        stats["pack_wait_seconds"] = round(time.perf_counter() - start, 4)
+    modes, entries, sources, caches, seconds = packs
+    stats["pack_read_seconds"] = round(seconds, 4)
+    for fmt, cache in caches.items():
+        stats[fmt + "_cache"] = cache.stats
     if mode == "mixed-int4":
-        edge = opts.int4_edge_blocks
-        if 2 * edge >= len(blocks):
-            raise ValueError("int4_edge_blocks leaves no mixed DiT blocks")
-        modes = [
-            "int8" if i < edge or i >= len(blocks) - edge else mode for i in range(len(blocks))
-        ]
         stats["int4_ffn_blocks"] = [i for i, value in enumerate(modes) if value == mode]
+    compact = opts.compact_weights and component != "text_encoder"
     counters = {}
-    entries = [None] * len(blocks)
-    caches = {}
     if mode in ("int8", "int4", "mixed-int4"):
         stats[mode + "_calls"] = counters
-        if opts.int8_cache:
-            for fmt in dict.fromkeys(modes):
-                indices = [i for i, value in enumerate(modes) if value == fmt]
-                cache = BlockCache(opts.int8_cache, component, mode=fmt, rebuild=opts.full_verify)
-                caches[fmt] = cache
-                stats[fmt + "_cache"] = cache.stats
-                for i, entry in zip(indices, cache.read_blocks(blocks, indices), strict=True):
-                    entries[i] = entry
     for i, (block, cached) in enumerate(zip(blocks, entries, strict=True)):
         cache = caches.get(modes[i])
-        quantize(block, modes[i], device, cached=cached, kernel=opts.int8_kernel, counters=counters)
+        quantize(
+            block,
+            modes[i],
+            device,
+            cached=cached if cached is not None else sources.get(i),
+            kernel=opts.int8_kernel,
+            counters=counters,
+        )
+        if compact and cached is None:
+            from .transport import compact_block
+
+            compact_block(block, device)
         if cache and cached is None:
             mapped = cache.write(i, block)
             for key, layer in block.named_modules():
@@ -55,6 +94,25 @@ def _prepare_blocks(blocks, mode, device, scratch, component, opts, stats):
             path = scratch / f"layer-{i}.safetensors"
             save_file(block.state_dict(), path)
             block.load_state_dict(load_file(path, backend="mmap"), assign=True)
+    if compact:
+        packed = [
+            layer
+            for block in blocks
+            for layer in block.modules()
+            if isinstance(layer, PackedLinear)
+        ]
+        stats["compact_weights"] = {
+            "escaped": sum(layer.mode == "int8" and layer.packed.ndim == 1 for layer in packed),
+            "binned": sum(
+                layer.mode == "int4" and layer.scale.element_size() == 2 for layer in packed
+            ),
+            "saved_bytes": sum(
+                layer.in_features * layer.out_features - layer.packed.nbytes
+                if layer.mode == "int8"
+                else layer.scale.numel() * 4 - layer.scale.nbytes
+                for layer in packed
+            ),
+        }
     stats["prepare_seconds"] = round(time.perf_counter() - start, 4)
 
 
@@ -65,6 +123,7 @@ def prequantize(
     *,
     quantization="int8",
     int4_edge_blocks=Options.int4_edge_blocks,
+    compact_weights=False,
 ):
     """Prepare the selected DiT partition(s) once, without running the decoders."""
     import torch
@@ -75,7 +134,10 @@ def prequantize(
     if quantization not in ("int8", "mixed-int4"):
         raise ValueError("Only INT8 and mixed-int4 DiT packs can be persisted")
     options = Options(
-        int8_cache=Path(cache_dir), quantization=quantization, int4_edge_blocks=int4_edge_blocks
+        int8_cache=Path(cache_dir),
+        quantization=quantization,
+        int4_edge_blocks=int4_edge_blocks,
+        compact_weights=compact_weights,
     )
     if Path(cache_dir).resolve().is_relative_to(root):
         raise ValueError("Choose a cache outside the source model directory")
@@ -141,21 +203,41 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
         if key in refiner:
             stats[key] = refiner[key]
     sigmas, extra = refine_plan(pipe, state, opts, device)
-    if opts.adaln_cache:
-        modulation = stats["adaln"] = {}
-        stats["adaln_saved_bytes"] = cache_adaln(
-            model,
-            state.get("row_timestep_plan") + extra,
-            device,
-            options=opts if opts.token_history == "int8" else None,
-            report=modulation,
-        )
-        for key in ("peak_allocated_mib", "peak_reserved_mib"):
-            if key in modulation:
-                stats[key] = max(stats.get(key, 0), modulation[key])
     blocks = model.transformer_blocks
-    if opts.denoiser == "h3":
-        _prepare_blocks(blocks, opts.quantization, device, scratch, name, opts, stats)
+    # Validate projections while the distinct AdaLN matrices are in flight.
+    # No worker reads a live block or enqueues a CUDA operation. A miss is
+    # still quantized by the caller after the modulation slots are released.
+    pending = None
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        if (
+            opts.compact_weights
+            and opts.int8_cache
+            and opts.adaln_cache
+            and opts.prefetch
+            and not opts.full_verify
+        ):
+            from .int8_cache import projection_layouts
+
+            pending = reader.submit(
+                _read_packs, projection_layouts(blocks), opts.quantization, name, opts
+            )
+        if opts.adaln_cache:
+            modulation = stats["adaln"] = {}
+            stats["adaln_saved_bytes"] = cache_adaln(
+                model,
+                state.get("row_timestep_plan") + extra,
+                device,
+                options=opts if opts.token_history == "int8" else None,
+                report=modulation,
+            )
+            for key in ("peak_allocated_mib", "peak_reserved_mib"):
+                if key in modulation:
+                    stats[key] = max(stats.get(key, 0), modulation[key])
+        if opts.denoiser == "h3":
+            _prepare_blocks(
+                blocks, opts.quantization, device, scratch, name, opts, stats, pending=pending
+            )
+    del pending
     ffn_stats = stats.setdefault("fast_ffn", {}) if opts.fast_ffn else None
     for layer in blocks:
         layer.ff = ChunkedFF(layer.ff, fast_stats=ffn_stats)

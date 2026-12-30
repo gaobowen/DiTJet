@@ -94,6 +94,8 @@ class PackedLinear(nn.Module):
         if self.expanded is not None:
             self._count(prefix + "chunk_reuse")
             return project(self.expanded)
+        escaped = not four and self.packed.dtype == torch.uint8
+        binned = four and self.scale.dtype == torch.int16
         weight = None
         if self.kernel != "torch" and x.is_cuda and x.dtype == torch.bfloat16 and x.numel():
             try:
@@ -102,17 +104,19 @@ class PackedLinear(nn.Module):
                 # Avoid a full BF16 weight for short GEMMs. For sustained large M
                 # reuse one expansion across all chunks and use the vendor GEMM.
                 rows = x.numel() // self.in_features
-                if self.kernel == "gemm" or (
-                    self.kernel == "auto" and not self.reuse and rows <= 64
+                if not (escaped or binned) and (
+                    self.kernel == "gemm"
+                    or (self.kernel == "auto" and not self.reuse and rows <= 64)
                 ):
                     y = kernels.linear(x, self.packed, self.scale)
                     self._count(prefix + "gemm")
                     return y if out is None else out.copy_(y)
-                weight = (
-                    kernels.expand4(self.packed, self.scale, self.in_features)
-                    if four
-                    else kernels.expand(self.packed, self.scale)
-                )
+                if four:
+                    weight = kernels.expand4(self.packed, self.scale, self.in_features)
+                elif escaped:
+                    weight = kernels.expand_escaped(self.packed, self.scale, self.in_features)
+                else:
+                    weight = kernels.expand(self.packed, self.scale)
                 self._count(prefix + "fused")
             except (ImportError, RuntimeError) as exc:
                 if self.kernel != "auto" or isinstance(exc, torch.cuda.OutOfMemoryError):
@@ -121,10 +125,20 @@ class PackedLinear(nn.Module):
                 self.kernel = "torch"
         if weight is None:
             self._count(prefix + "torch")
+            from .transport import scale_table, unpack_codes
+
+            if binned and x.dtype != torch.bfloat16:
+                raise ValueError("Compact INT4 scales require BF16 inference")
             if four:
-                weight = unpack4(self.packed, self.scale, self.in_features, x.dtype)
+                scale = self.scale
+                if binned:
+                    scale = scale_table(scale.device)[scale.int() + 32768]
+                weight = unpack4(self.packed, scale, self.in_features, x.dtype)
             else:
-                weight = self.packed.to(x.dtype)
+                q = self.packed
+                if escaped:
+                    q = unpack_codes(q, (self.out_features, self.in_features))
+                weight = q.to(x.dtype)
                 weight.mul_(self.scale.to(x.dtype))
         if self.reuse:
             self.expanded = weight

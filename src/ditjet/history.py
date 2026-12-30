@@ -42,7 +42,7 @@ def decode(packed, video):
 
 def forecast(ranges, target, multi):
     """Reserve at most one group. A wrong guess costs a full update, never stale data."""
-    from .motion import dynamic_threshold, motion_map
+    from .motion import concentrated, dynamic_threshold, motion_map
 
     guard = ranges[0].guard
     last = len(ranges) - 1
@@ -52,9 +52,14 @@ def forecast(ranges, target, multi):
         if multi:
             return None
         _, motion = motion_map(guard.scheduler.previous, guard.grid)
+        if getattr(guard, "detail", False) and concentrated(motion):
+            return None
         return 0 if motion["risk"] >= 0.65 else last
 
     key = next(reversed(guard.motion))
+    if getattr(guard, "detail", False) and concentrated(guard.motion[key]):
+        # No layer history is needed for a protected full refresh.
+        return None
     risk = guard.motion[key]["risk"]
     best, choice = 0.9, None
     for depth, group in enumerate(ranges):

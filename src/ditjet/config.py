@@ -50,6 +50,8 @@ class Options:
     motion_guard: bool = False
     token_recompute: bool = False
     token_history: str | None = None
+    compact_weights: bool = False
+    detail_guard: bool = False
 
     def __post_init__(self):
         if self.video_decoder not in VIDEO_DECODERS:
@@ -82,6 +84,16 @@ class Options:
             raise ValueError("Feature reuse requires original H3 RES 20")
         if self.motion_guard and not self.feature_threshold:
             raise ValueError("Motion guard requires a positive feature_threshold")
+        if self.compact_weights and (
+            self.denoiser != "h3"
+            or self.quantization not in ("mixed-int4", "int8")
+            or self.int8_kernel == "gemm"
+        ):
+            raise ValueError(
+                "Compact weights require H3 INT8 or mixed-int4 with an expansion kernel"
+            )
+        if self.detail_guard and not self.motion_guard:
+            raise ValueError("Detail guard requires motion_guard")
         if self.token_recompute and not self.motion_guard:
             raise ValueError("Token recomputation requires motion_guard")
         if self.token_recompute:
