@@ -50,6 +50,7 @@ def run(args):
         feature_threshold=args.feature_threshold,
         motion_guard=args.motion_guard,
         token_recompute=args.token_recompute,
+        token_history=args.token_history,
         fast_ffn=args.fast_ffn,
         fast_attention=args.fast_attention,
         int8_kernel=args.int8_kernel,
@@ -122,6 +123,12 @@ def run(args):
             for decision in g["decisions"].values()
             if "query_rows" in decision
         )
+        if info.get("codec") == "int8":
+            assert info["partial_calls"] <= info["saved_layers"]
+            unit = info["bytes"] // max(g["stop"] - g["first"] for g in reuse["groups"])
+            if info["storage"] == "pinned":
+                assert info["d2h_bytes"] == unit * info["saved_layers"]
+                assert info["h2d_bytes"] == unit * info["partial_calls"]
     with profile.open("x") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
     print(recipe, report["elapsed_s"], report["media"])
@@ -144,6 +151,11 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--motion-guard", action="store_true", help="Gate reuse per layer group using video motion"
+    )
+    parser.add_argument(
+        "--token-history",
+        choices=("int8", "bf16"),
+        help="Selective history policy. Default int8 uses one predicted group, bf16 saves all groups",
     )
     parser.add_argument(
         "--token-recompute", action="store_true", help="Recompute only active local video rows"

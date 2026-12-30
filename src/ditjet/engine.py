@@ -142,9 +142,17 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
             stats[key] = refiner[key]
     sigmas, extra = refine_plan(pipe, state, opts, device)
     if opts.adaln_cache:
+        modulation = stats["adaln"] = {}
         stats["adaln_saved_bytes"] = cache_adaln(
-            model, state.get("row_timestep_plan") + extra, device
+            model,
+            state.get("row_timestep_plan") + extra,
+            device,
+            options=opts if opts.token_history == "int8" else None,
+            report=modulation,
         )
+        for key in ("peak_allocated_mib", "peak_reserved_mib"):
+            if key in modulation:
+                stats[key] = max(stats.get(key, 0), modulation[key])
     blocks = model.transformer_blocks
     if opts.denoiser == "h3":
         _prepare_blocks(blocks, opts.quantization, device, scratch, name, opts, stats)

@@ -1,5 +1,6 @@
 """Selective H3 group updates with full-length attention context."""
 
+import itertools
 from contextlib import contextmanager
 
 import torch
@@ -8,12 +9,15 @@ from torch.nn import functional as F
 from .config import MIB
 
 
-def active_rows(grid, hot, current, previous):
-    """Select moving patches, their one-cell halo, and isolated feature outliers."""
+def active_rows(grid, hot, current, previous, *, wide=False):
+    """Select moving patches, a spatial and temporal halo, and isolated feature outliers."""
     video = current.size(0)
     mask = current.new_zeros(video, dtype=torch.float32)
     mask.index_fill_(0, hot, 1)
-    halo = F.max_pool3d(mask.view(1, 1, *grid), 3, stride=1, padding=1).flatten()
+    window = (3, 5, 5) if wide else (3, 3, 3)
+    halo = F.max_pool3d(
+        mask.view(1, 1, *grid), window, stride=1, padding=tuple(v // 2 for v in window)
+    ).flatten()
     # A small moving object may be outside the strongest motion peaks.
     old = previous.float()
     change = (current.float() - old).abs().mean(-1) / old.abs().mean(-1).clamp_min(1e-6)
@@ -30,10 +34,16 @@ class TokenContext:
     reference KV cache and never owns a reference to a swapped parameter.
     """
 
-    def __init__(self, buffer, prefix, report):
+    def __init__(self, buffer, prefix, report, *, compact=False):
         self.buffer = buffer
         self.prefix = prefix
         self.report = report
+        self.cache = None
+        if compact:
+            from .history import ActivationCache
+
+            self.cache = ActivationCache(buffer, report)
+            return
         self.copy_stream = None
         self.staging = None
         if not buffer.is_cuda and buffer.is_pinned():
@@ -48,8 +58,11 @@ class TokenContext:
         report["staging_bytes"] = self.staging.nbytes if self.staging is not None else 0
 
     def capture(self, index, states):
-        dest = self.buffer[index]
         video = states[0, self.prefix :]
+        if self.cache is not None:
+            self.cache.capture(index, video)
+            return
+        dest = self.buffer[index]
         if self.copy_stream is None:
             dest.copy_(video)
         else:
@@ -66,6 +79,11 @@ class TokenContext:
     def restore(self, index, states, selected):
         # Do not mutate the snapshot. Inactive rows supply K/V only, using
         # the layer's own input from the preceding full denoising pass.
+        if self.cache is not None:
+            full = states.new_empty((1, self.report["rows"], states.size(-1)))
+            self.cache.restore(index, full[0, self.prefix :])
+            full.index_copy_(1, selected, states)
+            return full
         src = self.buffer[index]
         if self.copy_stream is None:
             full = states.new_empty((1, self.prefix + src.size(0), src.size(1)))
@@ -130,8 +148,25 @@ def allocate_context(blocks, bounds, video, prompt, width, opts, info, state):
     if not torch.equal(video, torch.arange(start, total, device=video.device)):
         report["fallback"] = "non-contiguous target video"
         return None
-    shape = (bounds[-1] - bounds[0], video.numel(), width)
-    size = shape[0] * shape[1] * width * prompt.element_size()
+    compact = opts.token_history == "int8"
+    report["multi_reference"] = (
+        len(state.get("normalized_references") or state.get("references") or ()) > 1
+    )
+    if compact:
+        from .history import GROUP, encoded_bytes
+
+        if width % GROUP:
+            report["fallback"] = "unaligned activation width"
+            return None
+        layers = max(b - a for a, b in itertools.pairwise(bounds))
+        shape = (layers, encoded_bytes(video.numel() * width))
+        dtype = torch.uint8
+        size = layers * shape[1]
+    else:
+        shape = (bounds[-1] - bounds[0], video.numel(), width)
+        dtype = prompt.dtype
+        size = shape[0] * shape[1] * width * prompt.element_size()
+        report["codec"] = "bf16"
     host = False
     if prompt.is_cuda:
         kv = 0
@@ -148,9 +183,9 @@ def allocate_context(blocks, bounds, video, prompt, width, opts, info, state):
             return None
     try:
         buffer = torch.empty(
-            shape, device="cpu" if host else prompt.device, dtype=prompt.dtype, pin_memory=host
+            shape, device="cpu" if host else prompt.device, dtype=dtype, pin_memory=host
         )
-        history = TokenContext(buffer, start, report)
+        history = TokenContext(buffer, start, report, compact=compact)
     except RuntimeError as exc:
         if not host and not isinstance(exc, torch.cuda.OutOfMemoryError):
             raise

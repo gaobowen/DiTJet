@@ -356,3 +356,34 @@ def norm_rope(x, norm, cos, sin, out=None):
         enable_fp_fusion=False,
     )
     return out
+
+
+@triton.jit
+def _history(X, Q, PEAK, N, PACK: tl.constexpr, GROUP: tl.constexpr, ROWS: tl.constexpr):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    idx = row[:, None] * GROUP + tl.arange(0, GROUP)[None, :]
+    valid = row < N
+    if PACK:
+        x = tl.load(X + idx, mask=valid[:, None], other=0.0).to(tl.float32)
+        peak = tl.max(tl.abs(x), axis=1)
+        scale = 127.0 / tl.maximum(peak, 1.0e-30)
+        value = x * scale[:, None]
+        q = tl.where(value >= 0, value + 0.5, value - 0.5).to(tl.int8)
+        tl.store(Q + idx, q, mask=valid[:, None])
+        tl.store(PEAK + row, peak, mask=valid)
+    else:
+        peak = tl.load(PEAK + row, mask=valid, other=0.0).to(tl.float32)
+        q = tl.load(Q + idx, mask=valid[:, None], other=0).to(tl.float32)
+        tl.store(X + idx, q * (peak / 127.0)[:, None], mask=valid[:, None])
+
+
+def pack_history(groups, codes, peaks):
+    _history[(triton.cdiv(len(peaks), 8),)](
+        groups, codes, peaks, len(peaks), True, groups.shape[1], 8
+    )
+
+
+def unpack_history(codes, peaks, groups):
+    _history[(triton.cdiv(len(peaks), 8),)](
+        groups, codes, peaks, len(peaks), False, groups.shape[1], 8
+    )

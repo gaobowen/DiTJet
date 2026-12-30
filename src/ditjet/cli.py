@@ -145,6 +145,11 @@ def main(argv=None):
         help="Tighten RES 20 reuse per layer group using local video motion and feature drift",
     )
     p.add_argument(
+        "--token-history",
+        choices=("int8", "bf16"),
+        help="Selective history policy. Default int8 uses one predicted group, bf16 saves all groups",
+    )
+    p.add_argument(
         "--token-recompute",
         action="store_true",
         help="Recompute active tokens on local motion vetoes (requires --motion-guard)",

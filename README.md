@@ -326,9 +326,10 @@ on the guarded Python options. This experimental mode is off by default.
 It trades additional history storage and a small amount of trajectory
 drift for fewer query, output projection and FFN rows.
 
-When local motion or upstream drift blocks reuse, each layer in the
-group updates all prompt, reference and audio rows plus a subset of the
-generated video. The subset combines the motion peaks and their immediate
+When local motion or upstream drift blocks reuse and a matching snapshot
+is available, each layer in a selected group updates all prompt,
+reference and audio rows plus a subset of the generated video. The
+subset combines the motion peaks and their immediate
 spatial and temporal neighbours with the top 1% of video rows by relative
 feature change. It preserves row positions for RoPE and modulation.
 Every query attends to the full sequence. Inactive video keys and values
@@ -337,16 +338,37 @@ video rows receive the previous group residual. This is approximate.
 Global vetoes, selections over one third of the video and unavailable
 history keep the full group update. No benchmark boxes enter inference.
 
-The history uses BF16 on the GPU when placement allows it. Under memory
-pressure it uses pinned host memory up to the smaller of 3 GiB and 25%
-of available host RAM. A fixed one-sequence GPU staging buffer is
-allocated before planning resident layers and KV, and its size is
-reported as `staging_bytes`. Host storage adds PCIe traffic even when
-the guard rarely calls for a local update. Consult `features.tokens` for
-storage, bytes, transfers, partial layer calls and saved query rows.
-Each partial decision records the video and total query row counts.
-Layer call counts include these updates. See the
-[matched measurements](benchmarks/references/README.md#selective-token-recomputation).
+With selective updates enabled, `--token-history int8` (the default)
+keeps at most one predicted group. The first prediction uses the previous
+RES estimate. Subsequent ones compare recent local and upstream drift
+with the next step's threshold. A miss runs the full group. For multiple
+references the first eligible step and direct local vetoes always use
+full updates when protection triggers. Only an upstream veto in the
+last group can use selective replay, with a 3 × 5 × 5 spatiotemporal
+neighbourhood instead of the usual 3 × 3 × 3.
+
+The INT8 policy stores one BF16 peak per 128 activation channels.
+It keeps the compressed history on device when the model fits. Otherwise
+it uses pinned host memory up to the smaller of 3 GiB and 25% of available
+RAM. A single compressed staging slot is allocated before placing weights
+and KV. Replay prefetches only the next layer in the selected group.
+Weight prefetch may cross a group boundary on guaranteed full passes.
+With AdaLN caching and prefetch enabled, the INT8 policy also streams
+the one-shot modulation projections through two reusable slots. This
+overlaps staging and PCIe uploads without quantizing those projections
+or writing persistent activation files. If two slots do not fit the
+placement budget, table construction uses the original sequential path.
+Use `--token-history bf16` to restore the previous all-group policy.
+The policy changes history, protection and transfer scheduling.
+DiT weight precision and the reference KV cache have separate controls.
+
+Inspect `features.tokens` for history bytes, staging bytes, host transfers,
+partial calls and saved query rows. The INT8 policy also records
+`planned_groups` (one-based pass, zero-based group or null), `saved_layers`,
+`prefetched_layers` and `dense_fallbacks`. Each partial decision records
+video and total query counts. Layer call counts include these updates.
+See the [cache comparison](benchmarks/references/README.md#compressed-activation-history)
+and [original selective results](benchmarks/references/README.md#selective-token-recomputation).
 
 ### Sol INT8 video decoding
 

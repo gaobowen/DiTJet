@@ -49,6 +49,7 @@ class Options:
     fast_attention: bool = False
     motion_guard: bool = False
     token_recompute: bool = False
+    token_history: str | None = None
 
     def __post_init__(self):
         if self.video_decoder not in VIDEO_DECODERS:
@@ -83,6 +84,13 @@ class Options:
             raise ValueError("Motion guard requires a positive feature_threshold")
         if self.token_recompute and not self.motion_guard:
             raise ValueError("Token recomputation requires motion_guard")
+        if self.token_recompute:
+            if self.token_history is None:
+                object.__setattr__(self, "token_history", "int8")
+            if self.token_history not in ("int8", "bf16"):
+                raise ValueError("Expected int8 or bf16 token history")
+        elif self.token_history is not None:
+            raise ValueError("Token history requires token_recompute")
         if (self.fast_ffn or self.fast_attention) and self.denoiser != "h3":
             raise ValueError("Fused FFN and Q/K normalization require original H3")
         if self.int8_kernel not in INT8_KERNELS:

@@ -287,14 +287,19 @@ def stream_blocks(
             return 0
         return sum(i >= boundary for boundary in reuse_span)
 
-    # Never enqueue a copy across a conditional range. This also handles a
-    # fully resident prefix or tail and odd numbers of swapped middle blocks.
-    preloaded = set()
+    # Only steps explicitly known to run every group can safely prefetch
+    # across boundaries. Keep the conservative path for arbitrary wrappers.
+    conditional = report.get("features", {}).get("conditional_steps")
+    guarded = set()
     if plan.slots == 2:
         for j, i in enumerate(swaps):
             predecessor = swaps[j - 1] if j else 0
             if i != 0 and segment(predecessor) == segment(i):
-                preloaded.add(i)
+                guarded.add(i)
+    preloaded = guarded
+    dense = set(swaps) - {0}
+    if conditional is not None:
+        report["cross_group_prefetches"] = 0
 
     report["resident_weight_bytes"] = sum(sizes[i] for i in resident)
     uploaded = (
@@ -314,6 +319,11 @@ def stream_blocks(
         slot = slots[index % plan.slots] if index >= 0 else None
 
         def before(module, args):
+            nonlocal preloaded
+            if i == 0 and conditional is not None and plan.slots == 2:
+                step = len(layer["runs"]) + 1
+                preloaded = guarded if step in conditional else dense
+                report["cross_group_prefetches"] += len(preloaded) - len(guarded)
             if slot:
                 if i not in preloaded:
                     slot.load(module, layer)

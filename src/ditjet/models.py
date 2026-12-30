@@ -1,6 +1,8 @@
 """MiniMax H3 architecture and fixed, data-only loaders."""
 
 import json
+import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -157,8 +159,9 @@ class _ModulationTable(nn.Module):
         return self.active[0][self.index].chunk(6, dim=-1)
 
 
-def cache_adaln(model, row_plan, device):
+def cache_adaln(model, row_plan, device, *, options=None, report=None):
     """Compile the exact request schedule, then release each large projection."""
+    start = time.perf_counter()
     times = [pair[0] for pair in row_plan]
     if not times:
         raise ValueError("Empty denoising plan")
@@ -171,14 +174,35 @@ def cache_adaln(model, row_plan, device):
     active = [None]
     lengths = [t.numel() * 3 for t in times]
     saved = 0
-    for block in model.transformer_blocks:
-        projection = block.adaln_proj.to(device)
-        saved += sum(t.nbytes for t in projection.parameters())
-        table = torch.cat(projection(emb), dim=-1).cpu()
-        block.adaln_proj = _ModulationTable(len(tables), active)
-        tables.append(table.split(lengths))
-        saved -= table.nbytes
-        del projection
+    # The time projection of each block is used once. Stream these large
+    # matrices through two slots so CPU packing can overlap the previous
+    # transfer. Keeping them resident would displace the actual denoiser.
+    context = nullcontext()
+    streamed = False
+    stats = {} if report is None else report
+    if options is not None and options.prefetch and device.type == "cuda":
+        from .memory import Plan, block_bytes, stream_blocks, weight_budget
+
+        projections = [block.adaln_proj for block in model.transformer_blocks]
+        size = max(block_bytes(p) for p in projections)
+        budget = weight_budget(options)
+        if 2 * size <= budget:
+            plan = Plan(0, len(projections), 2, size, budget, ())
+            context = stream_blocks(projections, device, options, stats, placement=plan)
+            streamed = True
+
+    with context:
+        for block in model.transformer_blocks:
+            projection = block.adaln_proj
+            saved += sum(t.nbytes for t in projection.parameters())
+            if not streamed:
+                projection.to(device)
+            table = torch.cat(projection(emb), dim=-1).cpu()
+            block.adaln_proj = _ModulationTable(len(tables), active)
+            tables.append(table.split(lengths))
+            saved -= table.nbytes
+            del projection
+    stats["seconds"] = round(time.perf_counter() - start, 4)
 
     def select(module, args, kwargs):
         nonlocal step

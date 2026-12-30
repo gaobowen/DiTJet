@@ -69,6 +69,12 @@ class ResidualRange(nn.Module):
         ):
             raise ValueError("H3 packed features changed during denoising")
         save = step + 1 in self.eligible
+        cache = self.history.cache if self.history is not None else None
+        capture = (
+            save
+            and self.history is not None
+            and (cache is None or cache.matches(self.depth, step + 2))
+        )
         if save or step in self.eligible:
             probe = [x[0, rows, ::16].float() for rows in self.probes]
             if step in self.eligible and self.previous is not None:
@@ -98,13 +104,22 @@ class ResidualRange(nn.Module):
                     if self.history is not None and decision["reason"] in ("local", "upstream"):
                         from .tokens import active_rows
 
-                        active = active_rows(self.guard.grid, self.guard.active, video, previous)
+                        wide = cache is not None and cache.report["multi_reference"]
                         if kwargs or len(args) != 3:
                             decision["fallback"] = "unsupported block arguments"
-                        elif active.numel() * 3 > video.size(0):
-                            decision["fallback"] = "broad motion"
+                        elif wide and decision["reason"] == "local":
+                            decision["fallback"] = "multi-reference local drift"
+                        elif cache is not None and not cache.matches(self.depth, step + 1):
+                            decision["fallback"] = "history not scheduled"
                         else:
-                            return self.history.recompute(self, x, args, active, decision)
+                            active = active_rows(
+                                self.guard.grid, self.guard.active, video, previous, wide=wide
+                            )
+                            if active.numel() * 3 <= video.size(0):
+                                return self.history.recompute(self, x, args, active, decision)
+                            decision["fallback"] = "broad motion"
+                        if cache is not None:
+                            cache.report["dense_fallbacks"] += 1
                 if hit:
                     self.stats["hits"] += 1
                     self.stats["hit_steps"].append(step + 1)
@@ -115,7 +130,7 @@ class ResidualRange(nn.Module):
                     self.video = self.guard.sample(x)
                 self.delta.copy_(x)
         for i, layer in enumerate(self.layers):
-            if save and self.history is not None:
+            if capture:
                 with self.history.bind(layer, self.offset + i):
                     x = layer(x, *args, **kwargs)
             else:
@@ -137,6 +152,11 @@ class GuardedRanges(nn.Module):
 
     def forward(self, x, *args, **kwargs):
         skipped = 0
+        first = self.ranges[0]
+        if first.step + 1 in first.eligible and first.history is not None:
+            cache = first.history.cache
+            if cache is not None:
+                cache.plan(self.ranges, first.step + 2)
         for group in self.ranges:
             hits = group.stats["hits"]
             x = group(x, *args, **kwargs)
@@ -218,7 +238,10 @@ def prepare_reuse(model, state, opts, stats, *, scheduler=None):
         history = allocate_context(layers, bounds, video, prompt, width, opts, info, state)
         for group in ranges:
             group.history = history
-            group.offset = group.stats["first"] - lo
+            if history is not None and history.cache is None:
+                group.offset = group.stats["first"] - lo
+        if opts.token_history == "int8":
+            info["conditional_steps"] = [step + 1 for step in eligible]
     return bounds, GuardedRanges(ranges, info)
 
 

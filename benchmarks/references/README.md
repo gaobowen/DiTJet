@@ -694,3 +694,199 @@ associated mean temporal error increased from 2.7921 to 3.0085 across
 the evaluation window. Use the whole-group guard for this case when
 local fidelity matters. These measurements describe agreement with
 another generated clip and visible actions, without physical ground truth.
+
+## Compressed activation history
+
+Use the model, dependencies, cache setup and GPU isolation from
+[selective token recomputation](#selective-token-recomputation).
+The full-history baseline uses commit `7a82c3d`, which only supports
+the original BF16 policy. Omit `--token-history bf16` on that revision.
+The commands below run both policies on the current build. The group-only
+control checks whether selective replay still regresses against the
+version using only motion protection.
+
+```bash
+case_name=pair
+prefix="outputs/history-$case_name-7g"
+budget=(--vram-mib 6528 --allocator-mib 6528)
+common=(--recipe r2v --case "$case_name" --quantization mixed-int4
+        --int4-edge-blocks 4 --joint-kv --text-quantization int4
+        --refmod-cache .ditjet/refmod --qkv-chunk 4096
+        --ref-kv-blocks 8 --ref-kv-interval 2 --fast-ffn --fast-attention)
+gate=(--feature-threshold 0.12 --motion-guard)
+for codec in bf16 int8; do
+  python benchmarks/r2v.py "${common[@]}" "${budget[@]}" "${gate[@]}" \
+    --token-recompute --token-history "$codec" --output "$prefix-$codec.mp4"
+done
+python benchmarks/compare.py --token-history "$prefix-bf16.json" "$prefix-int8.json"
+python benchmarks/quality.py --case "$case_name" "$prefix-bf16.mp4" "$prefix-int8.mp4" \
+  --output "$prefix-quality.json"
+python benchmarks/motion.py "$prefix-bf16.mp4" "$prefix-int8.mp4" --output "$prefix-flow.json"
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" --output "$prefix-full.mp4"
+python benchmarks/guard.py --case "$case_name" "$prefix-full.mp4" \
+  "$prefix-bf16.mp4" "$prefix-int8.mp4" --output "$prefix-guard.json"
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" "${gate[@]}" --output "$prefix-group.mp4"
+python benchmarks/compare.py --token-recompute "$prefix-group.json" "$prefix-int8.json"
+```
+
+Repeat for `person` and `market`. For an uncapped 40 GB A100, use a
+new prefix and `budget=(--vram-mib 40960)`. As before, label the four
+visible actions per scene and use `benchmarks/events.py` to validate
+the evidence against the clip hashes. Keep the same no-reuse control
+and evaluation windows for the two policies within each budget.
+
+### Comparing full BF16 and on-demand INT8 history on A100
+
+Each row is one matched pair in the order BF16 → INT8. All runs
+used physical GPU 4 on one A100 PCIe 40 GB with warm caches. The
+7 GiB target used a 6,528 MiB allocator limit and the same placement
+budget. Peak denotes 500 ms device samples. Sub-sample peaks can be
+higher. Open uses a 40,960 MiB placement budget with no allocator cap.
+
+| Case | Budget | Total seconds | Change | Denoise seconds | Peak MiB | Denoise swap GiB | Layer calls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | 7 GiB | 64.70 → 57.76 | -10.7% | 48.16 → 41.59 | 6851 → 6869 | 179.53 → 182.71 | 898 → 910 |
+| person | Open | 64.45 → 60.23 | -6.5% | 46.04 → 41.56 | 18899 → 17157 | 0.00 → 0.00 | 898 → 910 |
+| market | 7 GiB | 61.35 → 54.62 | -11.0% | 44.98 → 38.19 | 6785 → 6867 | 159.41 → 159.41 | 822 → 822 |
+| market | Open | 62.26 → 56.96 | -8.5% | 43.87 → 38.60 | 18901 → 17139 | 0.00 → 0.00 | 822 → 822 |
+| pair | 7 GiB | 68.67 → 61.69 | -10.2% | 51.88 → 44.85 | 7023 → 7023 | 174.77 → 169.47 | 860 → 860 |
+| pair | Open | 68.89 → 64.04 | -7.0% | 49.98 → 45.37 | 19251 → 17387 | 0.00 → 0.00 | 860 → 860 |
+
+Both variants used selective token recomputation. The table counts
+layer snapshots over all five opportunities, including unused captures.
+The two transfer columns cover history only in the capped case. Both
+versions kept history on the GPU without the cap.
+
+| Case | Saved layers | Partial calls | D2H GiB | H2D GiB | Resident layers (7 GiB) | Queries across main layers |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | 190 → 60 | 50 → 36 | 10.14 → 1.63 | 2.67 → 0.98 | 11 → 11 | 5,804,782 → 5,954,926 |
+| market | 190 → 24 | 12 → 12 | 10.14 → 0.65 | 0.64 → 0.33 | 11 → 11 | 5,489,850 → 5,489,850 |
+| pair | 190 → 48 | 38 → 12 | 10.14 → 1.30 | 2.03 → 0.33 | 10 → 11 | 6,412,796 → 6,545,980 |
+
+Each version's MP4 hashes matched between budgets. We reused the three
+previously verified no-reuse videos generated under the 7 GiB budget and compared
+them against both versions in that budget. Scores apply to the identical
+uncapped outputs too.
+
+| Case | Whole SSIM | Region SSIM | Region SSIM P05 | Temporal MAE | Temporal error P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| person | 0.9655 → 0.9657 | 0.9421 → 0.9400 | 0.9292 → 0.9222 | 2.3729 → 2.3677 | 4.0526 → 4.2194 |
+| market | 0.9326 → 0.9396 | 0.9316 → 0.9310 | 0.9227 → 0.9221 | 2.2701 → 2.2659 | 5.6104 → 5.6330 |
+| pair | 0.9371 → 0.9412 | 0.9207 → 0.9361 | 0.8949 → 0.9182 | 3.0085 → 2.7600 | 4.9181 → 4.6358 |
+
+DINOv2 scores use center crops and, where applicable, detected face
+crops on common frames only. RAFT warp MAE measures errors between
+neighbouring frames in the same clip. It is independent of the separate
+no-reuse comparison above.
+
+| Case | MUSIQ | Person | Market | Shared face | Visible events / 4 | Warp MAE | Residual px/frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | 74.27 → 74.17 | 0.7615 → 0.7613 | — | 0.5004 → 0.4943 (124) | 3 → 3 | 0.711 → 0.709 | 0.139 → 0.141 |
+| market | 68.86 → 69.09 | — | 0.9336 → 0.9362 | — | 3 → 3 | 1.230 → 1.229 | 0.015 → 0.015 |
+| pair | 69.22 → 69.17 | 0.1136 → 0.1120 | 0.7966 → 0.7992 | 0.4074 → 0.4061 (96) | 4 → 4 | 1.479 → 1.482 | 0.328 → 0.327 |
+
+Event spans are one-based and inclusive. A dash means the action was
+absent or could not be confirmed from the rendered frames.
+
+| Case | Event | BF16 | INT8 |
+| --- | --- | ---: | ---: |
+| person | grasp | — | — |
+| person | lift | 12–28 | 12–28 |
+| person | sip | 33–78 | 33–78 |
+| person | return | 96–114 | 96–114 |
+| market | pedal | 3–42 | 3–42 |
+| market | depth | 1–101 | 1–101 |
+| market | walk | 3–48 | 3–48 |
+| market | occlusion | — | — |
+| pair | approach | 1–38 | 1–38 |
+| pair | turn | 33–61 | 33–61 |
+| pair | return | 67–92 | 67–92 |
+| pair | occlusion | 35–103 | 35–103 |
+
+### Memory, transfer and local fidelity
+
+Each history layer stores signed INT8 codes and one BF16 absolute
+maximum per 128 values. Capacity covers the largest eligible group.
+At 5,328 video rows and width 5,376 this takes 388.41 MiB, down from
+2,076.05 MiB. Group prediction reduced total captures across the
+three scenes from 570 to 132. At 7 GiB the mean history traffic per
+clip fell from 11.92 to 1.73 GiB in both directions combined. Counting
+denoising weight swaps as well, the reduction was 5.94%. These counters
+exclude other stages and transfers.
+
+Fifteen guaranteed dense passes admitted 45 prefetches across group
+boundaries under the cap. The five conditional passes still enforced
+the group boundaries. A single 27.74 MiB staging slot left room for
+11 resident layers in the two-reference run, up from 10. The guard
+kept eight reference KV blocks in all cases.
+
+### Timing breakdown
+
+The intermediate build included compressed history, group selection,
+cross-group prefetch and multi-reference protection. The final build
+also pipelined AdaLN projection uploads. This stage still transfers
+24.23 GiB at the original precision. It uses two 496.31 MiB slots on
+each side of PCIe while building each request's tables. They are released
+before denoiser placement. Disabling prefetch or having insufficient
+space for two slots retains the sequential path. The MP4 files matched
+the intermediate build byte for byte in all six comparisons.
+
+| Case | Group only, 7 GiB | Intermediate, 7 GiB | Final, 7 GiB | Intermediate, open | Final, open |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| person | 62.82 | 63.34 | 57.76 | 64.96 | 60.23 |
+| market | 60.30 | 60.53 | 54.62 | 62.49 | 56.96 |
+| pair | 67.08 | 68.02 | 61.69 | 69.40 | 64.04 |
+| Mean | 63.40 | 63.96 | 58.02 | 65.62 | 60.41 |
+
+All timings are in seconds. With the 7 GiB limit the intermediate
+build still took 0.89% longer than the group-only control. The
+final build reduced total time by 8.48% against that control and
+10.61% against BF16 history (64.91 → 58.02 s). Uncapped, mean
+time fell from 65.20 to 60.41 s and peak sampled memory fell by
+1,864 MiB. These are combined gains, including the AdaLN change.
+Each case uses one seed and one generation per configuration. Small
+differences may reflect run-to-run variation.
+
+### 7 GiB control with the same AdaLN uploads
+
+To measure the remaining cost, we repeated the group-only runs in a
+separate copy. The only code change was passing `options=opts` to
+`cache_adaln` for the group-only control in `engine.py`. This enabled
+the same two-slot pipeline on both sides. The three group-only MP4s
+were identical to their earlier counterparts. Selective runs also used
+the new boundary prefetch, placement and protection policies.
+
+| Case | Group only, s | Selective INT8, s | Total change | Denoise seconds |
+| --- | ---: | ---: | ---: | ---: |
+| person | 57.66 | 57.76 | +0.16% | 41.36 → 41.59 |
+| market | 54.51 | 54.62 | +0.20% | 38.17 → 38.19 |
+| pair | 61.55 | 61.69 | +0.24% | 44.99 → 44.85 |
+| Mean | 57.91 | 58.02 | +0.20% | 41.50 → 41.54 |
+
+With sequential AdaLN uploads, BF16 selective recomputation took
+2.38% longer than group-only protection. With pipelined uploads on
+both sides, mean total duration was 0.20% longer
+for selective recomputation. A single sample per case cannot resolve
+small timing differences. The two-reference crop scored 0.9317 SSIM
+with group-only protection and 0.9361 with compressed selective
+recomputation, both against the same no-reuse output.
+
+### Multi-reference occlusion
+
+The two-reference shoulder crop improved from 0.9207 to 0.9361
+mean SSIM and from 3.0085 to 2.7600 temporal MAE against the same
+no-reuse video. Early layout changes used a full update. Pass 8
+updated 1,143 video tokens per layer in the last group. Frame 80
+improved from 0.8873 to 0.9139 SSIM. The table subdivides the existing
+crop window using approximate action phases. Temporal MAE excludes
+pairs crossing an interval boundary.
+
+| Frames | Phase | Region SSIM | Temporal MAE |
+| --- | --- | ---: | ---: |
+| 37–51 | Entering | 0.9237 → 0.9319 | 3.4919 → 3.3721 |
+| 52–86 | Mostly hidden | 0.9100 → 0.9334 | 3.1220 → 2.7154 |
+| 87–108 | Reappearing | 0.9357 → 0.9434 | 2.4483 → 2.3450 |
+
+The person and market region SSIM declined slightly. The right flower
+stall's DINOv2 score fell from 0.8048 to 0.7820 despite the increase in
+whole-image market similarity. Both policies showed 10 of 12 events.

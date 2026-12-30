@@ -48,6 +48,7 @@ def check_inputs(profiles, case, uuid):
     from reference_cases import check_profile
 
     tokens = profiles[2]["options"].get("token_recompute", False)
+    history = profiles[1]["options"].get("token_recompute", False)
     common = None
     for i, p in enumerate(profiles):
         check_profile(case, p)
@@ -55,8 +56,11 @@ def check_inputs(profiles, case, uuid):
         guard = opts.pop("motion_guard", False)
         threshold = opts.pop("feature_threshold", 0)
         selective = opts.pop("token_recompute", False)
+        codec = opts.pop("token_history", "bf16" if selective else None)
+        if history and (not tokens or codec != (None, "bf16", "int8")[i]):
+            raise ValueError("Expected full, BF16 token history and INT8 token history")
         if (
-            selective != (tokens and i == 2)
+            selective != (tokens and (i == 2 or (history and i == 1)))
             or guard != (i == 2 or (tokens and i == 1))
             or (threshold > 0) != (i > 0)
         ):
