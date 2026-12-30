@@ -8,16 +8,26 @@ from .quant import INT4_GROUP
 
 
 @triton.jit
+def _unpack_pairs(pair):
+    v = pair.to(tl.int8, bitcast=True)
+    lo = (v << 4).to(tl.int8) >> 4
+    hi = v >> 4
+    return tl.join(lo, hi)
+
+
+@triton.jit
 def _expand4(W, S, Y, K: tl.constexpr, PAD: tl.constexpr, GROUP: tl.constexpr, BLOCK: tl.constexpr):
+    # One vector load per pair and one scale per group. H3 matrices need no tail masks.
     row = tl.program_id(0)
-    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    idx = row * PAD + cols
-    valid = cols < K
-    pair = tl.load(W + idx // 2, mask=valid, other=0).to(tl.int32)
-    nibble = (pair >> ((cols & 1) * 4)) & 15
-    delta = ((nibble ^ 8) - 8).to(tl.float32)
-    scale = tl.load(S + idx // GROUP, mask=valid, other=0.0)
-    tl.store(Y + row * K + cols, delta * scale, mask=valid)
+    begin = tl.program_id(1) * BLOCK
+    col = begin + tl.arange(0, BLOCK // 2) * 2
+    pair = tl.load(W + row * (PAD // 2) + col // 2, mask=col < K, other=0)
+    delta = tl.reshape(_unpack_pairs(pair), (BLOCK // GROUP, GROUP))
+    g = begin // GROUP + tl.arange(0, BLOCK // GROUP)
+    scale = tl.load(S + row * (PAD // GROUP) + g, mask=g < PAD // GROUP, other=0.0)
+    w = tl.reshape(delta.to(tl.float32) * scale[:, None], (BLOCK,))
+    out = begin + tl.arange(0, BLOCK)
+    tl.store(Y + row * K + out, w, mask=out < K)
 
 
 def expand4(packed, scale, k):
@@ -52,7 +62,7 @@ def expand(packed, scale):
 
 
 @triton.jit
-def _w8a16(
+def _packed_gemm(
     X,
     W,
     S,
@@ -60,38 +70,119 @@ def _w8a16(
     M,
     N: tl.constexpr,
     K: tl.constexpr,
+    FOUR: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    SPLIT: tl.constexpr,
 ):
-    rows = tl.program_id(0) * BM + tl.arange(0, BM)
-    cols = tl.program_id(1) * BN + tl.arange(0, BN)
-    scale = tl.load(S + cols, mask=cols < N, other=0).to(tl.bfloat16).to(tl.float32)
+    # Reuse compressed weight tiles across a small group of neighbouring M tiles.
+    pid = tl.program_id(0)
+    count_n: tl.constexpr = (N + BN - 1) // BN
+    first = pid // (GROUP_M * count_n) * GROUP_M
+    group = tl.minimum(tl.cdiv(M, BM) - first, GROUP_M)
+    tile = pid % (GROUP_M * count_n)
+    rows = (first + tile % group) * BM + tl.arange(0, BM)
+    cols = (tile // group) * BN + tl.arange(0, BN)
+    if not FOUR:
+        scale = tl.load(S + cols, mask=cols < N, other=0.0).to(tl.bfloat16).to(tl.float32)
     acc = tl.zeros((BM, BN), dtype=tl.float32)
-    for start in range(tl.cdiv(K, BK)):
-        k = start * BK + tl.arange(0, BK)
+    # Several CTAs share K only for narrow GEMMs with low tile occupancy.
+    # Use disjoint FP32 partials rather than racing atomic additions.
+    part = tl.program_id(1)
+    span: tl.constexpr = (K + BK - 1) // BK // SPLIT
+    for offset in range(span):
+        step = part * span + offset
+        k = step * BK + tl.arange(0, BK)
         x = tl.load(
             X + rows[:, None] * K + k[None, :], mask=(rows[:, None] < M) & (k[None, :] < K), other=0
         )
-        q = tl.load(
-            W + cols[:, None] * K + k[None, :], mask=(cols[:, None] < N) & (k[None, :] < K), other=0
-        )
-        w = (q.to(tl.float32) * scale[:, None]).to(tl.bfloat16)
+        if FOUR:
+            # A BK tile corresponds to one padded INT4 group per output channel.
+            groups: tl.constexpr = (K + BK - 1) // BK
+            byte = step * (BK // 2) + tl.arange(0, BK // 2)
+            pair = tl.load(
+                W + cols[:, None] * (groups * (BK // 2)) + byte[None, :],
+                mask=cols[:, None] < N,
+                other=0,
+            )
+            q = tl.reshape(_unpack_pairs(pair), (BN, BK))
+            s = tl.load(S + cols * groups + step, mask=cols < N, other=0.0)
+            w = (q.to(tl.float32) * s[:, None]).to(tl.bfloat16)
+        else:
+            q = tl.load(
+                W + cols[:, None] * K + k[None, :],
+                mask=(cols[:, None] < N) & (k[None, :] < K),
+                other=0,
+            )
+            w = (q.to(tl.float32) * scale[:, None]).to(tl.bfloat16)
         acc = tl.dot(x, tl.trans(w), acc)
     tl.store(
-        Y + rows[:, None] * N + cols[None, :], acc, mask=(rows[:, None] < M) & (cols[None, :] < N)
+        Y + (part * M + rows[:, None]) * N + cols[None, :],
+        acc,
+        mask=(rows[:, None] < M) & (cols[None, :] < N),
     )
 
 
+@triton.jit
+def _reduce_partials(P, Y, MN, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
+    cols = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    acc = tl.zeros((BLOCK,), tl.float32)
+    for part in tl.static_range(SPLIT):
+        acc += tl.load(P + part * MN + cols, mask=cols < MN, other=0.0)
+    tl.store(Y + cols, acc, mask=cols < MN)
+
+
+def _gemm_tiles(m, n, k, four):
+    if m > 64:
+        # The explicit low-workspace path. Auto prefers one expansion here.
+        bm, bn = (128, 64) if four and m <= 1024 else (64, 128)
+        return bm, bn, 1, 4, 3
+    bm = max(16, triton.next_power_of_2(m))
+    # Parallelize over K for small M on wide H3 projections. Bound the
+    # temporary reduction to 8 MiB and keep an unsplit tail-safe path.
+    if n <= 8192 and k >= 4096 and k % (4 * INT4_GROUP) == 0:
+        if four and m > 32:
+            return bm, 64, 4, 2, 4
+        return bm, (64 if m <= 32 else 128), 4, 4, 3
+    return bm, 64, 1, 4, 3
+
+
 def linear(x, packed, scale):
-    """Dequantize within the GEMM, without a dense weight allocation."""
-    n, k = packed.shape
+    """W8A16 or groupwise W4A16, with no dense weight allocation."""
+    n, width = packed.shape
+    k = x.shape[-1]
+    four = packed.dtype == torch.uint8
+    groups = triton.cdiv(k, INT4_GROUP) if four else 1
+    if width != (groups * INT4_GROUP // 2 if four else k) or scale.shape != (n, groups):
+        raise ValueError("Invalid packed GEMM shapes")
     m = x.numel() // k
     out = torch.empty((*x.shape[:-1], n), device=x.device, dtype=x.dtype)
-    bm = 32 if m <= 32 else 64
-    bn = 128
-    grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
-    _w8a16[grid](x.contiguous(), packed, scale, out, m, n, k, bm, bn, 64, num_warps=4, num_stages=3)
+    if not m or not n:
+        return out
+    bm, bn, split, warps, stages = _gemm_tiles(m, n, k, four)
+    grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn), split)
+    dest = out if split == 1 else torch.empty((split, m, n), device=x.device, dtype=torch.float32)
+    _packed_gemm[grid](
+        x.contiguous(),
+        packed.contiguous(),
+        scale.contiguous(),
+        dest,
+        m,
+        n,
+        k,
+        four,
+        bm,
+        bn,
+        INT4_GROUP,
+        4,
+        split,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    if split != 1:
+        _reduce_partials[(triton.cdiv(m * n, 1024),)](dest, out, m * n, split, 1024)
     return out
 
 

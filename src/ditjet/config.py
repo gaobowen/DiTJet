@@ -4,6 +4,7 @@ from pathlib import Path
 MIB = 1024**2
 MODES = ("int8", "fp8", "w6a8", "bf16")
 TEXT_MODES = (*MODES, "int4")
+DIT_MODES = (*MODES, "mixed-int4")
 INT8_KERNELS = ("auto", "torch", "fused", "gemm")
 FASTH3 = "fasth3-omniref-r2v"
 DENOISERS = ("h3", FASTH3, "h3-convrot")
@@ -41,6 +42,8 @@ class Options:
     qkv_chunk: int = 0
     ref_kv_blocks: int = 0
     ref_kv_interval: int = 2
+    int4_edge_blocks: int = 4
+    joint_kv: bool = False
 
     def __post_init__(self):
         if self.video_decoder not in VIDEO_DECODERS:
@@ -69,7 +72,11 @@ class Options:
             raise ValueError(f"{self.sampler} requires {fixed} grid nodes including zero")
         if self.int8_kernel not in INT8_KERNELS:
             raise ValueError(f"int8_kernel must be one of {INT8_KERNELS}")
-        if self.quantization not in MODES:
+        if self.int4_edge_blocks < 0:
+            raise ValueError("int4_edge_blocks must be nonnegative")
+        if self.joint_kv and self.denoiser != "h3":
+            raise ValueError("Joint planning requires original H3 projections")
+        if self.quantization not in DIT_MODES:
             raise ValueError(f"quantization must be one of {MODES}")
         if self.text_quantization not in TEXT_MODES:
             raise ValueError(f"text_quantization must be one of {TEXT_MODES}")

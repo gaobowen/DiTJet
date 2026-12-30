@@ -133,3 +133,120 @@ trajectory behind an occluder.
 | pair | `turn` | 19–60 | 22–62 |
 | pair | `return` | 64–85 | 65–88 |
 | pair | `occlusion` | 36–101 | 37–105 |
+
+## Mixed DiT comparison
+
+Use a separate checkout of `090f389` for the baseline engine to reproduce
+the historical comparison. Keep the working directory, model files and
+shared caches fixed. For a current-build precision comparison, use the same
+checkout for both runs. Verify both caches are warm and use new file names.
+
+```bash
+case_name=pair
+prefix="outputs/mixed-$case_name-7g"
+budget=(--vram-mib 6528 --allocator-mib 6528)
+common=(--recipe r2v --case "$case_name" --text-quantization int4
+        --refmod-cache .ditjet/refmod --qkv-chunk 4096
+        --ref-kv-blocks 8 --ref-kv-interval 2)
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" --output "$prefix-before.mp4"
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" --quantization mixed-int4 \
+  --int4-edge-blocks 4 --joint-kv --output "$prefix-after.mp4"
+python benchmarks/compare.py --mixed "$prefix-before.json" "$prefix-after.json"
+python benchmarks/quality.py --case "$case_name" "$prefix-before.mp4" "$prefix-after.mp4" \
+  --output "$prefix-quality.json"
+python benchmarks/motion.py "$prefix-before.mp4" "$prefix-after.mp4" \
+  --output "$prefix-flow.json"
+```
+
+Repeat with `person`, `market` and `pair`. For the uncapped 40 GB A100 use
+`budget=(--vram-mib 40960)` and a new output prefix. Use the reference
+engine's own benchmark script and set `PYTHONPATH` to its `src` directory
+for the historical run. The `--mixed` comparator allows the DiT precision,
+edge depth and joint planning to differ. It checks requested reference KV
+settings, text precision, inputs, prompt, seed and hardware. Check the
+effective KV depth separately, especially on memory-constrained devices.
+Review the four case events on the actual output videos before using
+`benchmarks/events.py`. Event intervals cannot be inferred from RAFT alone.
+
+## Mixed DiT results on a single A100
+
+The baseline is `090f389`. All runs used the same original H3 checkpoint,
+RES 20, warm reference and pack caches, INT4 text, 4096-row QKV chunks
+and eight effective KV layers with a two-step refresh interval. The
+candidate enabled mixed INT4 with four INT8 blocks at each end, automatic
+GEMM selection and joint placement. Each row is one sequential comparison
+on physical GPU 4 of an A100 PCIe 40 GB system. Timings include all stages
+from verification through MP4 export and exclude offline scoring. Device
+peaks are 500 ms samples. The 7 GiB simulation used a 6528 MiB PyTorch
+allocator limit. These measurements cannot predict RTX 3070 timings.
+
+| Case | Budget | Time (s), INT8 → mixed | Change | Peak (MiB), INT8 → mixed |
+| --- | --- | ---: | ---: | ---: |
+| person | 7 GiB | 72.24 → 75.93 | +5.1% | 6,793 → 7,033 |
+| person | Uncapped | 78.50 → 73.24 | -6.7% | 21,019 → 16,775 |
+| market | 7 GiB | 71.82 → 71.51 | -0.4% | 6,839 → 6,885 |
+| market | Uncapped | 78.40 → 73.34 | -6.5% | 21,151 → 16,779 |
+| pair | 7 GiB | 78.54 → 77.69 | -1.1% | 7,023 → 7,051 |
+| pair | Uncapped | 85.42 → 80.68 | -5.6% | 21,199 → 16,821 |
+| person, reversed run order | 7 GiB | 72.28 → 72.60 | +0.4% | 6,829 → 7,033 |
+
+For each version the 7 GiB and uncapped clips were byte-identical.
+The repeat also matched its corresponding clip. Scores use all 124 frames.
+Face is the DINOv2 mean on frames with detections in both versions.
+Landmarks averages the three fixed scene crops. Events are a single
+reviewer's count of the four visible actions in each case.
+
+| Case | Version | MUSIQ | Person | Face | Shared frames | Market | Landmarks | Warp MAE | Events |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | INT8 | 74.48 | 0.7642 | 0.5020 | 124 | – | – | 0.721 | 3/4 |
+| person | Mixed | 73.88 | 0.7621 | 0.4912 | 124 | – | – | 0.697 | 3/4 |
+| market | INT8 | 68.02 | – | – | – | 0.9354 | 0.8895 | 1.230 | 3/4 |
+| market | Mixed | 68.75 | – | – | – | 0.9343 | 0.8774 | 1.207 | 3/4 |
+| pair | INT8 | 69.80 | 0.1271 | 0.4280 | 98 | 0.8107 | 0.7850 | 1.552 | 4/4 |
+| pair | Mixed | 68.99 | 0.1136 | 0.4081 | 98 | 0.8007 | 0.7861 | 1.483 | 4/4 |
+
+Mixed precision reduced the aligned DiT block footprint from 17.96 to
+13.99 GiB. At 7 GiB it kept blocks 0–7 and 46–49 resident, up from a
+10-block prefix. The two staging buffers each shrank from 367.8 to
+271.2 MiB. Total repeated denoiser transfers fell from 287.31 to 201.25
+GiB. This leaves both compute time and the cost of one-time uploads,
+which can hide much of the transfer gain. The initial pack reused eight
+INT8 blocks and wrote 11.12 GiB of mixed blocks in 37.54 seconds.
+
+All video runs used the expansion and chunk reuse path. Direct GEMM
+tuning was measured separately on synthetic projection shapes.
+
+### Packed GEMM crossover
+
+A100 timings in milliseconds for 5376 input and 7168 output features,
+using the median of 20 iterations after four warmups. The old INT4 text
+path always expanded the weights. The new automatic path uses split-K
+GEMM on these 32- and 64-row projections and expansion for long inputs.
+
+| Precision | Rows | Previous auto | New expansion | New direct GEMM | Direct peak MiB | Direct max error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W8A16 | 32 | 0.1205 | 0.1935 | 0.0868 | 4.31 | 0.00781 |
+| W8A16 | 64 | 0.1660 | 0.1768 | 0.0970 | 7.88 | 0.00781 |
+| W8A16 | 1024 | 0.8220 | 0.7200 | 0.8427 | 14.00 | 0.00781 |
+| W8A16 | 4096 | 2.0290 | 1.9663 | 3.0821 | 56.00 | 0.00781 |
+| W4A16 | 32 | 0.2153 | 0.2169 | 0.0902 | 3.94 | 0.00781 |
+| W4A16 | 64 | 0.1939 | 0.1941 | 0.1476 | 7.88 | 0.00781 |
+| W4A16 | 1024 | 0.8292 | 0.8163 | 1.4414 | 14.00 | 0.00781 |
+| W4A16 | 4096 | 2.2711 | 1.5176 | 3.2250 | 56.00 | 0.01562 |
+
+Peak denotes extra allocator bytes during the projection, including its
+output. Error compares against PyTorch on the same quantized weights.
+The direct kernel can save memory at large M at the cost of throughput.
+These crossovers were measured on one A100 and may differ on other GPUs.
+
+### Interpreting the clips
+
+Both mug clips start with a hand already on the handle. The rider in
+the market recedes without clearly crossing and separating from the
+walkers. Both paired clips show a rider reappearing behind the subject.
+The person score in the paired scene includes a background change. For
+the face region, the shared-frame cosine fell by 0.0199, and face
+detections fell from 113 to 98 frames. Head angle and occlusion affect
+this measurement. Lower warp error alongside a smaller movement amplitude
+is insufficient evidence for improved physical realism. There is only
+one seed per prompt.

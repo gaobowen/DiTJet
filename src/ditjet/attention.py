@@ -132,31 +132,44 @@ def configure_attention(blocks, state, opts, device, stats, plan):
     start = 0
     refresh = []
     info = None
-    if opts.ref_kv_blocks:
-        if opts.ref_kv_blocks > len(blocks):
+    placement = None
+    depth = opts.ref_kv_blocks
+    unit = 0
+    if depth:
+        if depth > len(blocks):
             raise ValueError("ref_kv_blocks exceeds denoiser depth")
         start, count = reference_span(state)
-        refresh = refresh_plan(plan, start, count, opts.ref_kv_interval, opts.steps - 1)
         attn = blocks[0].attn
         dtype = state.get("prompt_embeds").dtype
-        size = 2 * opts.ref_kv_blocks * count * attn.inner_dim * dtype.itemsize
+        unit = 2 * count * attn.inner_dim * dtype.itemsize
+    if opts.joint_kv and device.type == "cuda":
+        from .memory import block_bytes, plan_joint, weight_budget
+
+        placement = plan_joint(
+            [block_bytes(b) for b in blocks], weight_budget(opts), opts.prefetch, depth, unit
+        )
+        depth = placement.kv_blocks
+    if opts.ref_kv_blocks:
+        size = unit * depth
         if size > (opts.vram_mib - opts.reserve_mib) * MIB:
             raise ValueError("Reference KV exceeds budget. Reduce ref_kv_blocks or reference size.")
-        # Reserve the snapshots before the offload planner computes residency.
-        cache = torch.empty(
-            (opts.ref_kv_blocks, 2, 1, count, attn.heads, attn.head_dim), device=device, dtype=dtype
-        )
+        if depth:
+            refresh = refresh_plan(plan, start, count, opts.ref_kv_interval, opts.steps - 1)
+            cache = torch.empty(
+                (depth, 2, 1, count, attn.heads, attn.head_dim), device=device, dtype=dtype
+            )
         info = stats["reference_kv"] = {
             "rows": count,
             "bytes": size,
-            "blocks": opts.ref_kv_blocks,
+            "requested_blocks": opts.ref_kv_blocks,
+            "blocks": depth,
             "refreshes": 0,
             "hits": 0,
             "refresh_steps": [i for i, v in enumerate(refresh) if v],
         }
     for i, block in enumerate(blocks):
-        if opts.qkv_chunk or i < opts.ref_kv_blocks:
-            slot = cache[i] if i < opts.ref_kv_blocks else None
+        if opts.qkv_chunk or i < depth:
+            slot = cache[i] if i < depth else None
             block.attn.set_processor(
                 ChunkedAttention(
                     opts.qkv_chunk,
@@ -167,3 +180,4 @@ def configure_attention(blocks, state, opts, device, stats, plan):
                     stats=info,
                 )
             )
+    return placement

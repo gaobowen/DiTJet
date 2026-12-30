@@ -120,3 +120,40 @@ def test_compare_convrot_receipts_count_extra_verification_once(tmp_path):
     paths[1].write_text(json.dumps(new))
     with pytest.raises(ValueError, match="settings differ"):
         compare(paths)
+
+
+def test_mixed_comparison_keeps_text_and_kv_settings(tmp_path):
+    paths = [tmp_path / name for name in ("before.json", "after.json")]
+    profile = {
+        "workflow": "ref2va",
+        "revision": "same",
+        "hardware": {"uuid": "device"},
+        "input_sha256": [{"kind": "image", "sha256": "content"}],
+        "options": {"quantization": "int8", "ref_kv_blocks": 8, "text_quantization": "int4"},
+        "prompt": "test",
+        "elapsed_s": 2,
+        "stages": {
+            "verify": {"seconds": 0, "peak_allocated_mib": 0},
+            "denoise.denoise": {
+                "seconds": 1,
+                "peak_allocated_mib": 10,
+                "plan": {"swapped": 3},
+                "layers": [],
+            },
+        },
+    }
+    for path in paths:
+        path.with_suffix(".mp4").write_bytes(b"test")
+    paths[0].write_text(json.dumps(profile))
+    profile["options"].update(quantization="mixed-int4", int4_edge_blocks=4, joint_kv=True)
+    paths[1].write_text(json.dumps(profile))
+    with pytest.raises(ValueError, match="settings differ"):
+        compare(paths)
+    result = compare(paths, mixed=True)
+    assert result["runs"][1]["quantization"] == "mixed-int4"
+    assert result["runs"][1]["joint_kv"]
+    for field, value in (("ref_kv_blocks", 6), ("text_quantization", "bf16")):
+        changed = profile | {"options": profile["options"] | {field: value}}
+        paths[1].write_text(json.dumps(changed))
+        with pytest.raises(ValueError, match="settings differ"):
+            compare(paths, mixed=True)

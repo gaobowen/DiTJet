@@ -1,4 +1,4 @@
-"""Time H3 INT8 projections on one selected GPU, excluding compilation and quantization."""
+"""Time H3 W8A16 and W4A16 projections on one selected GPU, excluding compilation and quantization."""
 
 import argparse
 import json
@@ -18,18 +18,23 @@ def measure(layer, x, iterations):
     baseline = layer(x)
     for kernel in ("torch", "fused", "gemm"):
         layer.kernel = kernel
+        layer.counters.clear()
         for _ in range(4):
             output = layer(x)
         error = (output.float() - baseline.float()).abs()
         events = [torch.cuda.Event(enable_timing=True) for _ in range(iterations + 1)]
         torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        start_bytes = torch.cuda.memory_allocated()
         events[0].record()
         for event in events[1:]:
             layer(x)
             event.record()
         events[-1].synchronize()
         results[kernel] = {
+            "peak_extra_mib": (torch.cuda.max_memory_allocated() - start_bytes) / 2**20,
             "median_ms": median(a.elapsed_time(b) for a, b in pairwise(events)),
+            "calls_including_warmup": layer.counters.copy(),
             "max_abs_error": error.max().item(),
             "mean_abs_error": error.mean().item(),
         }
@@ -39,6 +44,7 @@ def measure(layer, x, iterations):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iterations", type=int, default=20)
+    parser.add_argument("--mode", choices=("int8", "int4"), default="int8")
     args = parser.parse_args()
     if args.iterations < 1 or torch.cuda.device_count() != 1:
         parser.error("Select exactly one GPU and a positive iteration count")
@@ -50,7 +56,7 @@ def main():
         (14336, 5376, (1024,)),
     ):
         layer = PackedLinear(
-            nn.Linear(k, n, bias=False, dtype=torch.bfloat16), "int8", "cuda"
+            nn.Linear(k, n, bias=False, dtype=torch.bfloat16), args.mode, "cuda"
         ).cuda()
         for m in rows:
             x = torch.randn((m, k), dtype=torch.bfloat16, device="cuda")
@@ -60,6 +66,7 @@ def main():
             {
                 "uuid": str(torch.cuda.get_device_properties(0).uuid),
                 "iterations": args.iterations,
+                "mode": args.mode,
                 "runs": runs,
             },
             indent=2,

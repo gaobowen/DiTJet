@@ -6,9 +6,9 @@ from pathlib import Path
 from .checkpoint import EXPORTS, MANIFEST, download, extra_weights, required_files, verify
 from .config import (
     DENOISERS,
+    DIT_MODES,
     INT8_KERNELS,
     MIB,
-    MODES,
     SAMPLERS,
     TEXT_MODES,
     VIDEO_DECODERS,
@@ -60,7 +60,18 @@ def main(argv=None):
             p.add_argument("--dry-run", action="store_true")
         if command == "prequantize":
             p.add_argument("--int8-cache", type=Path, required=True)
+            p.add_argument("--quantization", choices=("int8", "mixed-int4"), default="int8")
+        if command in ("generate", "prequantize"):
+            p.add_argument(
+                "--int4-edge-blocks",
+                type=int,
+                default=Options.int4_edge_blocks,
+                help="Keep N blocks at each end entirely INT8 in mixed-int4 mode",
+            )
     p = commands.choices["generate"]
+    p.add_argument(
+        "--joint-kv", action="store_true", help="Plan reference KV and resident weights together"
+    )
     p.add_argument(
         "--sampler",
         choices=SAMPLERS,
@@ -93,7 +104,9 @@ def main(argv=None):
     p.add_argument("--profile", type=Path, help="Write stage and layer timings to JSON")
     for name in ("width", "height", "frames", "steps", "seed", "vram_mib", "reserve_mib", "tile"):
         p.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(Options, name))
-    p.add_argument("--quantization", choices=MODES, default=Options.quantization, help="DiT layers")
+    p.add_argument(
+        "--quantization", choices=DIT_MODES, default=Options.quantization, help="DiT layers"
+    )
     p.add_argument(
         "--text-quantization",
         choices=TEXT_MODES,
@@ -102,7 +115,7 @@ def main(argv=None):
     )
     p.add_argument("--scratch", type=Path, help="File-back quantized layers here to reduce RAM use")
     p.add_argument(
-        "--int8-cache", type=Path, help="Persistent INT8 blocks and optional INT4 text weights"
+        "--int8-cache", type=Path, help="Persistent INT8, mixed DiT and INT4 text blocks"
     )
     p.add_argument("--refmod-cache", type=Path, help="Private directory for encoded Ref2VA media")
     p.add_argument(
@@ -134,7 +147,14 @@ def main(argv=None):
         elif command == "prequantize":
             print(
                 json.dumps(
-                    prequantize(args["model_dir"], args["int8_cache"], args["workflow"]), indent=2
+                    prequantize(
+                        args["model_dir"],
+                        args["int8_cache"],
+                        args["workflow"],
+                        quantization=args["quantization"],
+                        int4_edge_blocks=args["int4_edge_blocks"],
+                    ),
+                    indent=2,
                 )
             )
         elif command == "generate":

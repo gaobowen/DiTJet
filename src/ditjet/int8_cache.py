@@ -15,7 +15,7 @@ from safetensors import SafetensorError
 from safetensors.torch import load_file, save_file
 
 from .checkpoint import MANIFEST
-from .quant import INT4_GROUP, PackedLinear, linear_layers
+from .quant import INT4_GROUP, PackedLinear, linear_layers, projection_mode
 
 
 def _stamp(path):
@@ -40,10 +40,13 @@ class BlockCache:
             raise ValueError(f"Unknown cache component: {component}")
         source = {k: v for k, v in MANIFEST["files"].items() if k.startswith(component + "/")}
         # Bump the schema if rounding, packing, or module traversal changes.
-        if mode not in ("int8", "int4") or (mode == "int4" and component != "text_encoder"):
+        allowed = ("int8", "int4" if component == "text_encoder" else "mixed-int4")
+        if mode not in allowed:
             raise ValueError("Unsupported block cache format")
         self.mode = mode
         fmt = "int8-row-v1" if mode == "int8" else f"int4-group{INT4_GROUP}-v1"
+        if mode == "mixed-int4":
+            fmt = f"attn-int8-row-ff-int4-group{INT4_GROUP}-ls2-v1"
         schema = [fmt, MANIFEST["revision"], component, source, str(torch.__version__)]
         self.key = hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
         self.root = Path(directory) / f"{component}-{self.key}"
@@ -68,9 +71,10 @@ class BlockCache:
         for name, _, _, layer in linear_layers(block):
             shape = (layer.out_features, layer.in_features)
             packed, scale = weights[name + ".packed"], weights[name + ".scale"]
-            groups = (shape[1] + INT4_GROUP - 1) // INT4_GROUP if self.mode == "int4" else 1
-            width = groups * INT4_GROUP // 2 if self.mode == "int4" else shape[1]
-            dtype = torch.uint8 if self.mode == "int4" else torch.int8
+            int4 = projection_mode(self.mode, name) == "int4"
+            groups = (shape[1] + INT4_GROUP - 1) // INT4_GROUP if int4 else 1
+            width = groups * INT4_GROUP // 2 if int4 else shape[1]
+            dtype = torch.uint8 if int4 else torch.int8
             if packed.shape != (shape[0], width) or packed.dtype != dtype:
                 return None
             if scale.shape != (shape[0], groups) or scale.dtype != torch.float32:
@@ -91,11 +95,12 @@ class BlockCache:
             pass
         return None, 0
 
-    def read_blocks(self, blocks):
+    def read_blocks(self, blocks, indices=None):
         if self.rebuild:
-            return [None] * len(blocks)
+            return [None] * (len(blocks) if indices is None else len(indices))
         with ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, 4)) as pool:
-            entries = list(pool.map(self._read, enumerate(blocks)))
+            items = enumerate(blocks) if indices is None else ((i, blocks[i]) for i in indices)
+            entries = list(pool.map(self._read, items))
         self.stats["hits"] = sum(data is not None for data, _ in entries)
         self.stats["file_bytes"] = sum(size for _, size in entries)
         return [data for data, _ in entries]
@@ -104,7 +109,7 @@ class BlockCache:
         path = self.root / f"{i:04d}.safetensors"
         data = {}
         for name, layer in block.named_modules():
-            if isinstance(layer, PackedLinear) and layer.mode == self.mode:
+            if isinstance(layer, PackedLinear) and layer.mode == projection_mode(self.mode, name):
                 data[name + ".packed"] = layer.packed
                 data[name + ".scale"] = layer.scale
         # A crash between the two atomic replacements gives a cache miss.

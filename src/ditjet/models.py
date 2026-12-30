@@ -87,7 +87,11 @@ class ChunkedFF(nn.Module):
 
         # A swap slot belongs to this block only until its forward hook returns.
         # Keep at most this FFN's two dense projections across the token chunks.
-        linears = [m for m in self.ff.modules() if isinstance(m, PackedLinear) and m.mode == "int8"]
+        linears = [
+            m
+            for m in self.ff.modules()
+            if isinstance(m, PackedLinear) and m.mode in ("int8", "int4")
+        ]
         result = torch.empty_like(x)
         try:
             for layer in linears:

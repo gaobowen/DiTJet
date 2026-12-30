@@ -280,3 +280,41 @@ def test_p0_pipeline_reuses_clean_latents(small, tmp_path):
     assert run(2)[0]["built"] == 1
     Image.new("RGB", (64, 64), (88, 33, 99)).save(file)
     assert run(1)[0]["built"] == 1
+
+
+@torch.inference_mode()
+def test_res20_mixed_ffn_roundtrip(small, tmp_path):
+    from PIL import Image
+
+    from ditjet.sampling import schedule
+
+    torch.set_num_threads(2)
+    file = tmp_path / "input.png"
+    Image.new("RGB", (64, 64), (101, 22, 5)).save(file)
+    opts = Options(
+        sampler="res20",
+        width=64,
+        height=64,
+        reference_image_short_edge=64,
+        ref_kv_blocks=2,
+        joint_kv=True,
+        quantization="mixed-int4",
+        int4_edge_blocks=0,
+        int8_cache=tmp_path / "packed",
+    )
+    results = []
+    for key in ("built", "hits"):
+        pipe = build_pipeline(small, "ref2va", torch.device("cpu"))
+        pipe.scheduler = schedule("res20", 12.0)
+        pipe.audio_scheduler = schedule("res20", 3.0)
+        state = _state("xxx", opts, references=[f"image={file}"])
+        report = {}
+        _run(pipe, state, "ref2va", lambda k: load_module(small / k), opts, report)
+        denoise = report["denoise.denoise"]
+        assert denoise["mixed-int4_cache"][key] == len(denoise["int4_ffn_blocks"])
+        assert denoise["mixed-int4_calls"]["int4_torch"] > 0
+        assert denoise["mixed-int4_calls"]["torch"] > 0
+        assert denoise["reference_kv"]["hits"] > 0
+        assert torch.isfinite(state.latents).all()
+        results.append(state.latents)
+    assert torch.equal(*results)

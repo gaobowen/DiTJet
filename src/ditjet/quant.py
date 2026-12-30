@@ -7,13 +7,19 @@ from torch.nn import functional as F
 INT4_GROUP = 64
 
 
-def pack4(w):
+def pack4(w, *, optimize=False):
     """Symmetric per-group W4A16. Store the first signed nibble in the low bits."""
     n, k = w.shape
     padded = F.pad(w, (0, -k % INT4_GROUP)) if k % INT4_GROUP else w
     groups = padded.view(n, -1, INT4_GROUP)
     scale = groups.abs().amax(-1).float().clamp_min_(1e-12).div_(7)
-    q = (groups.float() / scale[..., None]).round_().clamp_(-7, 7).to(torch.uint8).view(n, -1)
+    q = (groups.float() / scale[..., None]).round_().clamp_(-7, 7)
+    if optimize:
+        # Minimize group reconstruction error at fixed codes, then round again.
+        for _ in range(2):
+            scale = (q * groups).sum(-1).div_(q.square().sum(-1).clamp_min_(1)).clamp_min_(1e-12)
+            q = (groups.float() / scale[..., None]).round_().clamp_(-7, 7)
+    q = q.to(torch.uint8).view(n, -1)
     return (q[:, ::2] & 15) | (q[:, 1::2] << 4), scale
 
 
@@ -36,9 +42,9 @@ def unpack6(packed):
     return ((q.flatten(1) << 2).to(torch.int8) >> 2).contiguous()
 
 
-def _compress(w, mode):
+def _compress(w, mode, *, optimize=False):
     if mode == "int4":
-        return pack4(w)
+        return pack4(w, optimize=optimize)
     limit = {"int8": 127, "fp8": 448, "w6a8": 31}[mode]
     scale = w.abs().amax(1, keepdim=True).float().clamp_min(1e-12) / limit
     q = (w.float() / scale).clamp_(-limit, limit)
@@ -49,7 +55,9 @@ def _compress(w, mode):
 
 
 class PackedLinear(nn.Module):
-    def __init__(self, layer, mode, device, *, cached=None, kernel="auto", counters=None):
+    def __init__(
+        self, layer, mode, device, *, cached=None, kernel="auto", counters=None, optimize=False
+    ):
         super().__init__()
         self.mode = mode
         self.kernel = kernel
@@ -62,7 +70,8 @@ class PackedLinear(nn.Module):
         # Bound conversion workspace even for H3's large SwiGLU projections.
         if cached is None:
             parts = [
-                _compress(chunk.to(device), mode) for chunk in layer.weight.detach().split(512)
+                _compress(chunk.to(device), mode, optimize=optimize)
+                for chunk in layer.weight.detach().split(512)
             ]
             weights, scales = zip(*parts)
             cached = torch.cat(weights).cpu(), torch.cat(scales).cpu()
@@ -73,57 +82,51 @@ class PackedLinear(nn.Module):
     def _count(self, name):
         self.counters[name] = self.counters.get(name, 0) + 1
 
-    def _int8(self, x):
+    def _packed_linear(self, x):
+        four = self.mode == "int4"
+        prefix = "int4_" if four else ""
         if self.expanded is not None:
-            self._count("chunk_reuse")
+            self._count(prefix + "chunk_reuse")
             return F.linear(x, self.expanded)
+        weight = None
         if self.kernel != "torch" and x.is_cuda and x.dtype == torch.bfloat16 and x.numel():
             try:
                 from . import kernels
 
-                # Small M can use one GEMM with tile-local dequantization.
-                # For long sequences, expand once and use the vendor BF16 GEMM.
+                # Avoid a full BF16 weight for short GEMMs. For sustained large M
+                # reuse one expansion across all chunks and use the vendor GEMM.
+                rows = x.numel() // self.in_features
                 if self.kernel == "gemm" or (
-                    self.kernel == "auto" and not self.reuse and x.numel() // self.in_features <= 64
+                    self.kernel == "auto" and not self.reuse and rows <= 64
                 ):
                     y = kernels.linear(x, self.packed, self.scale)
-                    self._count("gemm")
+                    self._count(prefix + "gemm")
                     return y
-                weight = kernels.expand(self.packed, self.scale)
-                self._count("fused")
-                if self.reuse:
-                    self.expanded = weight
-                return F.linear(x, weight)
+                weight = (
+                    kernels.expand4(self.packed, self.scale, self.in_features)
+                    if four
+                    else kernels.expand(self.packed, self.scale)
+                )
+                self._count(prefix + "fused")
             except (ImportError, RuntimeError) as exc:
                 if self.kernel != "auto" or isinstance(exc, torch.cuda.OutOfMemoryError):
                     raise
                 self._count("fallback")
                 self.kernel = "torch"
-        self._count("torch")
-        weight = self.packed.to(x.dtype)
-        weight.mul_(self.scale.to(x.dtype))
+        if weight is None:
+            self._count(prefix + "torch")
+            if four:
+                weight = unpack4(self.packed, self.scale, self.in_features, x.dtype)
+            else:
+                weight = self.packed.to(x.dtype)
+                weight.mul_(self.scale.to(x.dtype))
+        if self.reuse:
+            self.expanded = weight
         return F.linear(x, weight)
 
     def forward(self, x):
-        if self.mode == "int8":
-            y = self._int8(x)
-        elif self.mode == "int4":
-            weight = None
-            if x.is_cuda and x.dtype == torch.bfloat16 and self.kernel != "torch":
-                try:
-                    from .kernels import expand4
-
-                    weight = expand4(self.packed, self.scale, self.in_features)
-                    self._count("int4_fused")
-                except (ImportError, RuntimeError) as exc:
-                    if self.kernel != "auto" or isinstance(exc, torch.cuda.OutOfMemoryError):
-                        raise
-                    self.kernel = "torch"
-                    self._count("fallback")
-            if weight is None:
-                weight = unpack4(self.packed, self.scale, self.in_features, x.dtype)
-                self._count("int4_torch")
-            y = F.linear(x, weight)
+        if self.mode in ("int8", "int4"):
+            y = self._packed_linear(x)
         elif self.mode == "w6a8":
             flat = x.reshape(-1, self.in_features)
             a_scale = flat.abs().amax(-1, keepdim=True).float().clamp_min(1e-12) / 127
@@ -153,10 +156,24 @@ def linear_layers(block, prefix=""):
             yield from linear_layers(child, prefix + name + ".")
 
 
+def projection_mode(mode, name):
+    if mode == "mixed-int4":
+        return "int4" if name.startswith("ff.") else "int8"
+    return mode
+
+
 def quantize(block, mode, device, *, cached=None, kernel="auto", counters=None):
     if mode == "bf16":
         return
     for key, parent, name, layer in list(linear_layers(block)):
         data = None if cached is None else (cached[key + ".packed"], cached[key + ".scale"])
-        packed = PackedLinear(layer, mode, device, cached=data, kernel=kernel, counters=counters)
+        packed = PackedLinear(
+            layer,
+            projection_mode(mode, key),
+            device,
+            cached=data,
+            kernel=kernel,
+            counters=counters,
+            optimize=mode == "mixed-int4",
+        )
         setattr(parent, name, packed)

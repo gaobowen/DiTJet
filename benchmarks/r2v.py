@@ -12,7 +12,7 @@ from e2e import PROMPT, check_media
 from reference_cases import CASES, images
 
 from ditjet import Options, generate
-from ditjet.config import FASTH3, TEXT_MODES, VIDEO_DECODERS
+from ditjet.config import DIT_MODES, FASTH3, INT8_KERNELS, TEXT_MODES, VIDEO_DECODERS
 
 PRESETS = {
     "ditjet": ("h3", "euler"),
@@ -44,6 +44,10 @@ def run(args):
     denoiser, sampler = PRESETS[recipe]
     opts = Options(
         denoiser=denoiser,
+        quantization=args.quantization,
+        int4_edge_blocks=args.int4_edge_blocks,
+        joint_kv=args.joint_kv,
+        int8_kernel=args.int8_kernel,
         video_decoder=args.video_decoder,
         fused_rope=args.fused_rope,
         refine_steps=args.refine_steps,
@@ -109,6 +113,10 @@ def parse_args(argv=None):
     parser.add_argument(
         "--text-quantization", choices=TEXT_MODES, default=Options.text_quantization
     )
+    parser.add_argument("--quantization", choices=DIT_MODES, default=Options.quantization)
+    parser.add_argument("--int4-edge-blocks", type=int, default=Options.int4_edge_blocks)
+    parser.add_argument("--joint-kv", action="store_true")
+    parser.add_argument("--int8-kernel", choices=INT8_KERNELS, default="auto")
     parser.add_argument("--refmod-cache", type=Path)
     parser.add_argument("--qkv-chunk", type=int, default=0)
     parser.add_argument("--ref-kv-blocks", type=int, default=0)

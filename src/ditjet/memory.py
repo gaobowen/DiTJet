@@ -37,6 +37,9 @@ class Plan:
     slots: int
     slot_bytes: int
     budget: int
+    resident_indices: tuple[int, ...] | None = None
+    kv_blocks: int = 0
+    kv_bytes: int = 0
 
 
 def plan_blocks(sizes: list[int], budget: int, prefetch: bool) -> Plan:
@@ -58,6 +61,75 @@ def plan_blocks(sizes: list[int], budget: int, prefetch: bool) -> Plan:
             if prefix + slots * largest <= budget:
                 return Plan(resident, len(sizes) - resident, slots, largest, budget)
     raise AssertionError("A single slot must fit the largest block")
+
+
+def plan_joint(sizes, budget, prefetch, requested, bytes_per_kv):
+    """Admit KV and weights together, accounting for the actual largest swap.
+
+    H3 has one block size per precision. Enumerate both populations, including
+    non-prefix placements, to minimize swapped bytes at a given cache depth.
+    """
+    if not 0 <= requested <= len(sizes) or (requested and bytes_per_kv <= 0):
+        raise ValueError("Invalid joint KV request")
+    if not sizes or max(sizes) > budget:
+        return plan_blocks(sizes, budget, prefetch)
+    if sum(sizes) <= budget:
+        # Never introduce a CPU swap just to admit optional snapshots.
+        count = min(requested, (budget - sum(sizes)) // max(1, bytes_per_kv))
+        return Plan(
+            len(sizes), 0, 0, 0, budget, tuple(range(len(sizes))), count, count * bytes_per_kv
+        )
+    largest = max(sizes)
+    large = [i for i, size in enumerate(sizes) if size == largest]
+    small = [i for i, size in enumerate(sizes) if size != largest]
+    # Pinning every large layer may enable two small slots even if two
+    # large ones would not fit.
+    double = 2 * largest
+    if small:
+        double = min(double, len(large) * largest + 2 * max(sizes[i] for i in small))
+    slots = 2 if prefetch and budget >= double else 1
+    # Also handle atypical heterogeneous checkpoints using original-order
+    # prefixes within each set. Never assume the smaller blocks are identical.
+    candidates = []
+    for n in range(len(large) + 1):
+        used = n * largest
+        if used > budget:
+            break
+        for m in range(len(small) + 1):
+            if m:
+                used += sizes[small[m - 1]]
+            if used > budget:
+                break
+            slot = largest if n < len(large) else max(sizes[i] for i in small[m:])
+            left = budget - used - slots * slot
+            if left >= 0:
+                count = min(requested, left // max(1, bytes_per_kv))
+                candidates.append((used, count, slot, n, m))
+    # Keep double buffering if possible. Allow the KV cache to displace at
+    # most one smallest block relative to the best zero-KV placement.
+    floor = max(row[0] for row in candidates) - min(sizes)
+    _, count, slot, n, m = max(
+        (row for row in candidates if row[0] >= floor),
+        key=lambda row: (row[1], row[0], -row[2]),
+    )
+    resident = tuple(sorted(large[:n] + small[:m]))
+    return Plan(
+        len(resident),
+        len(sizes) - len(resident),
+        slots,
+        slot,
+        budget,
+        resident,
+        count,
+        count * bytes_per_kv,
+    )
+
+
+def weight_budget(options, reserve=None):
+    torch.cuda.empty_cache()
+    free, _ = available_bytes()
+    limit = options.vram_mib * MIB - torch.cuda.memory_allocated()
+    return min(limit, free) - (reserve or options.reserve_mib) * MIB
 
 
 def _tensors(block):
@@ -90,9 +162,11 @@ def _record_peaks(report, device):
 class _Slot:
     """One GPU buffer and, for async copies, one page-locked staging buffer."""
 
-    def __init__(self, size, device, stream):
+    def __init__(self, size, device, stream, *, staging=None):
         self.gpu = torch.empty(size, device=device, dtype=torch.uint8)
-        self.host = torch.empty(size, pin_memory=True, dtype=torch.uint8) if stream else None
+        self.host = staging
+        if stream and self.host is None:
+            self.host = torch.empty(size, pin_memory=True, dtype=torch.uint8)
         self.stream = stream
         self.ready = None
         self.used = None
@@ -145,29 +219,72 @@ class _Slot:
         self.bindings = []
 
 
+def _upload_residents(blocks, indices, sizes, device, report):
+    """Coalesce the one-time upload, rotating two pinned buffers even without swaps."""
+    start = time.perf_counter()
+    size = max(sizes[i] for i in indices)
+    try:
+        staging = [torch.empty(size, pin_memory=True, dtype=torch.uint8) for _ in range(2)]
+    except RuntimeError as exc:
+        if not any(x in str(exc).lower() for x in ("pin", "host", "memory")):
+            raise
+        report["resident_fallback"] = "pageable upload"
+        return False
+    stream = torch.cuda.current_stream(device)
+    pending = [None, None]
+    stats = {"copies": [], "bytes": 0}
+    for j, i in enumerate(sorted(indices)):
+        lane = j % 2
+        if pending[lane] is not None:
+            pending[lane].synchronize()
+        # Each block retains its own GPU allocation via the bound tensor views.
+        # Only the two CPU staging areas are overwritten during initialization.
+        slot = _Slot(sizes[i], device, stream, staging=staging[lane])
+        slot.load(blocks[i], stats)
+        slot.bind()
+        pending[lane] = slot.ready
+    for event in pending:
+        if event is not None:
+            event.synchronize()
+    report["resident_upload"] = {
+        "bytes": stats["bytes"],
+        "h2d_ms": sum(a.elapsed_time(b) for a, b in stats["copies"]),
+        "seconds": round(time.perf_counter() - start, 4),
+    }
+    return True
+
+
 @contextmanager
-def stream_blocks(blocks, device, options, report, *, reserve=None):
+def stream_blocks(blocks, device, options, report, *, reserve=None, placement=None):
     """A stage owns its blocks. Resident modules are discarded at stage exit."""
     if device.type == "cpu":
         yield
         return
-    torch.cuda.empty_cache()
-    free, _ = available_bytes()
-    limit = options.vram_mib * MIB - torch.cuda.memory_allocated()
-    budget = min(limit, free) - (reserve or options.reserve_mib) * MIB
     sizes = [block_bytes(block) for block in blocks]
-    plan = plan_blocks(sizes, budget, options.prefetch)
+    if placement is None:
+        plan = plan_blocks(sizes, weight_budget(options, reserve), options.prefetch)
+    else:
+        plan = placement
     stream = torch.cuda.Stream() if plan.slots == 2 else None
     try:
         slots = [_Slot(plan.slot_bytes, device, stream) for _ in range(plan.slots)]
     except RuntimeError as exc:
         if not stream or not any(x in str(exc).lower() for x in ("pin", "host", "memory")):
             raise
-        plan = plan_blocks(sizes, budget, False)
+        plan = plan_blocks(sizes, plan.budget - plan.kv_bytes, False)
         slots = [_Slot(plan.slot_bytes, device, None)]
         report["fallback"] = "synchronous copy"
     report["plan"] = asdict(plan)
-    report["resident_weight_bytes"] = sum(sizes[: plan.resident])
+    resident = set(range(plan.resident) if plan.resident_indices is None else plan.resident_indices)
+    swaps = [i for i in range(len(blocks)) if i not in resident]
+    positions = {i: j for j, i in enumerate(swaps)}
+    report["resident_weight_bytes"] = sum(sizes[i] for i in resident)
+    uploaded = (
+        placement is not None
+        and options.prefetch
+        and resident
+        and _upload_residents(blocks, resident, sizes, device, report)
+    )
     if plan.slots == 2:
         stream.wait_stream(torch.cuda.current_stream())
     stats = [{"copies": [], "runs": [], "bytes": 0, "peak": 0, "extra": 0} for _ in blocks]
@@ -175,7 +292,7 @@ def stream_blocks(blocks, device, options, report, *, reserve=None):
 
     def attach(i, block):
         layer = stats[i]
-        index = i - plan.resident
+        index = positions.get(i, -1)
         slot = slots[index % plan.slots] if index >= 0 else None
 
         def before(module, args):
@@ -183,8 +300,9 @@ def stream_blocks(blocks, device, options, report, *, reserve=None):
                 if plan.slots == 1 or i == 0:
                     slot.load(module, layer)
                 slot.bind()
-                if plan.slots == 2 and i + 1 < len(blocks):
-                    slots[(index + 1) % 2].load(blocks[i + 1], stats[i + 1])
+                if plan.slots == 2 and index + 1 < len(swaps):
+                    nxt = swaps[index + 1]
+                    slots[(index + 1) % 2].load(blocks[nxt], stats[nxt])
             layer["entry"] = _record_peaks(report, device)["current"]
             torch.cuda.reset_peak_memory_stats(device)
             event = torch.cuda.Event(enable_timing=True)
@@ -199,11 +317,11 @@ def stream_blocks(blocks, device, options, report, *, reserve=None):
                 layer["extra"] = max(layer["extra"], peak - layer["entry"])
             if slot and getattr(slot, "bindings", None):
                 slot.release()
-            if i == 0 and plan.resident and plan.slots == 2 and output is not None:
+            if i == 0 and slot is None and plan.slots == 2 and output is not None:
                 # Overlap the first upload with the resident prefix too.
-                slots[0].load(blocks[plan.resident], stats[plan.resident])
+                slots[0].load(blocks[swaps[0]], stats[swaps[0]])
 
-        if slot is None:
+        if slot is None and not uploaded:
             block.to(device)
         handles.append(block.register_forward_pre_hook(before))
         handles.append(block.register_forward_hook(after, always_call=True))

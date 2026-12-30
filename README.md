@@ -193,6 +193,71 @@ attention controls while checking input hashes, model, prompt, seed, sampler
 and hardware. Inspect `stages.vae_encoder.refmod`, `stages.text_encoder.int4_cache`
 and `stages["denoise.denoise"].reference_kv` for cache behavior.
 
+### Mixed INT4 DiT and joint weight / reference KV planning
+
+Two independent opt-ins extend original H3, including RES 20. Both work with
+the earlier P0 controls. The default DiT precision is still INT8. ConvRot
+exports already contain quantized weights and cannot use this policy.
+
+```bash
+ditjet prequantize --workflow ref2va --quantization mixed-int4 \
+  --int4-edge-blocks 4 --int8-cache .ditjet/int8-cache
+ditjet generate --sampler res20 --quantization mixed-int4 --int4-edge-blocks 4 \
+  --int8-cache .ditjet/int8-cache --joint-kv --vram-mib 6528 \
+  --refmod-cache .ditjet/refmod --text-quantization int4 \
+  --qkv-chunk 4096 --ref-kv-blocks 8 --ref-kv-interval 2 \
+  --reference image=benchmarks/references/person.png --reference-image-short-edge 512 \
+  --prompt "The woman in <Picture 1> takes a sip from her mug." \
+  --output outputs/person-mixed.mp4 --profile outputs/person-mixed.json
+```
+
+* **Layer policy.** The first and last four of H3's 50 DiT blocks use INT8.
+  In the middle 42 blocks, Q/K/V and the attention output stay INT8 while
+  both SwiGLU projections use signed 4-bit groups of 64. Each group gets
+  two least-squares scale updates with re-rounding. Increasing
+  `--int4-edge-blocks` protects more layers. Zero applies INT4 to every
+  block's FFN. This setting leaves the prompt refiner, AdaLN, text encoder
+  and VAEs under their existing precision controls.
+* **Cache.** The edge blocks reuse INT8 entries. The mixed blocks use their
+  own versioned, checksummed files keyed by source and block index, so
+  changing the edge count can reuse all compatible files. Prequantization
+  populates DiT files only. Warm the text and reference caches with a prior
+  generation before timing. Inspect `int8_cache`, `mixed-int4_cache`,
+  `int4_ffn_blocks` and `mixed-int4_calls` under `stages.denoise.denoise`.
+* **Placement.** With `--joint-kv`, the planner accounts for reference rows,
+  precision, actual block sizes and swap buffers before allocating KV.
+  It can pin large blocks at either end to reduce both swap buffers. It
+  prefers double buffering with prefetch, and admits as many requested KV
+  blocks as possible while losing at most one smallest block's worth of
+  resident weights against a zero-KV plan. If all weights fit, they remain
+  resident. A smaller actual KV depth changes the approximate attention
+  path. Check `reference_kv.blocks` and `plan.resident_indices` in each
+  run. Without the flag, the original fixed KV count and prefix placement
+  apply. The new planner also batches resident uploads through two reusable
+  pinned buffers when prefetch is enabled. The profile separates
+  `resident_upload` from repeated `swap_h2d_bytes`.
+* **GEMM.** The existing `--int8-kernel` switch controls both W8A16 and W4A16.
+  `gemm` forces the Triton BF16 tensor-core kernel with tile-local unpacking,
+  FP32 accumulation and grouped tile ordering. Short, wide projections
+  (up to 64 rows, at most 8192 outputs and K divisible by 256 with K ≥ 4096)
+  split K into four parts with a deterministic reduction using at most
+  8 MiB of temporary FP32 storage. `fused` expands the packed
+  weights on the GPU for a BF16 linear operation. The FFN reuses that
+  expansion across chunks of a single call. In `auto`, short, unshared
+  projections can use the direct kernel while large or reused projections
+  use the expansion path. `torch` selects the portable implementation.
+  Compare `python benchmarks/int8.py --mode int8` and
+  `python benchmarks/int8.py --mode int4` on one visible GPU. The error
+  columns compare arithmetic on the same packed weights. Use the video
+  scores to assess the effect of changing precision.
+
+See [the matched test commands](benchmarks/references/README.md#mixed-dit-comparison)
+and [A100 results](benchmarks/references/README.md#mixed-dit-results-on-a-single-a100).
+In three uncapped reference cases the observed wall time fell by 5.6–6.7%.
+At the 7 GiB target, denoising transfers fell by 30% with no consistent
+end-to-end gain. The placement target alone does not enforce a process-wide
+cap.
+
 ### Sol INT8 video decoding
 
 Select `--video-decoder sol-int8` independently of the denoiser. The
@@ -281,7 +346,8 @@ occupy host RAM.
 The denoiser uses `--quantization int8` by default. The text encoder runs once
 per request and streams its original weights with `--text-quantization bf16`.
 This avoids a conversion pass and extra RAM for compressed weights. Both
-options accept these modes.
+options accept these modes. DiT additionally supports `mixed-int4`, and
+the text encoder supports `int4`.
 
 | Mode | Transformer and text decoder linear layers |
 | --- | --- |

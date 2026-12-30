@@ -19,16 +19,31 @@ def _prepare_blocks(blocks, mode, device, scratch, component, opts, stats):
     if mode == "bf16":
         return
     start = time.perf_counter()
-    cache = None
+    modes = [mode] * len(blocks)
+    if mode == "mixed-int4":
+        edge = opts.int4_edge_blocks
+        if 2 * edge >= len(blocks):
+            raise ValueError("int4_edge_blocks leaves no mixed DiT blocks")
+        modes = [
+            "int8" if i < edge or i >= len(blocks) - edge else mode for i in range(len(blocks))
+        ]
+        stats["int4_ffn_blocks"] = [i for i, value in enumerate(modes) if value == mode]
     counters = {}
-    if mode in ("int8", "int4"):
+    entries = [None] * len(blocks)
+    caches = {}
+    if mode in ("int8", "int4", "mixed-int4"):
         stats[mode + "_calls"] = counters
         if opts.int8_cache:
-            cache = BlockCache(opts.int8_cache, component, mode=mode, rebuild=opts.full_verify)
-            stats[mode + "_cache"] = cache.stats
-    entries = cache.read_blocks(blocks) if cache else [None] * len(blocks)
+            for fmt in dict.fromkeys(modes):
+                indices = [i for i, value in enumerate(modes) if value == fmt]
+                cache = BlockCache(opts.int8_cache, component, mode=fmt, rebuild=opts.full_verify)
+                caches[fmt] = cache
+                stats[fmt + "_cache"] = cache.stats
+                for i, entry in zip(indices, cache.read_blocks(blocks, indices), strict=True):
+                    entries[i] = entry
     for i, (block, cached) in enumerate(zip(blocks, entries, strict=True)):
-        quantize(block, mode, device, cached=cached, kernel=opts.int8_kernel, counters=counters)
+        cache = caches.get(modes[i])
+        quantize(block, modes[i], device, cached=cached, kernel=opts.int8_kernel, counters=counters)
         if cache and cached is None:
             mapped = cache.write(i, block)
             for key, layer in block.named_modules():
@@ -43,18 +58,29 @@ def _prepare_blocks(blocks, mode, device, scratch, component, opts, stats):
     stats["prepare_seconds"] = round(time.perf_counter() - start, 4)
 
 
-def prequantize(model_dir, cache_dir, workflow):
+def prequantize(
+    model_dir,
+    cache_dir,
+    workflow,
+    *,
+    quantization="int8",
+    int4_edge_blocks=Options.int4_edge_blocks,
+):
     """Prepare the selected DiT partition(s) once, without running the decoders."""
     import torch
 
     from .models import load_module
 
     root = Path(model_dir).resolve()
-    options = Options(int8_cache=Path(cache_dir))
+    if quantization not in ("int8", "mixed-int4"):
+        raise ValueError("Only INT8 and mixed-int4 DiT packs can be persisted")
+    options = Options(
+        int8_cache=Path(cache_dir), quantization=quantization, int4_edge_blocks=int4_edge_blocks
+    )
     if Path(cache_dir).resolve().is_relative_to(root):
         raise ValueError("Choose a cache outside the source model directory")
     if not torch.cuda.is_available():
-        raise RuntimeError("INT8 prequantization requires a CUDA device")
+        raise RuntimeError("DiT prequantization requires a CUDA device")
     report = {"verify": verify(root, workflow, reuse=True)}
     names = ["transformer_ref"] if workflow == "ref2va" else ["transformer"]
     if workflow == "all":
@@ -64,7 +90,13 @@ def prequantize(model_dir, cache_dir, workflow):
             model = load_module(root / name)
             stats = report[name] = {}
             _prepare_blocks(
-                model.transformer_blocks, "int8", torch.device("cuda"), None, name, options, stats
+                model.transformer_blocks,
+                quantization,
+                torch.device("cuda"),
+                None,
+                name,
+                options,
+                stats,
             )
             del model
     return report
@@ -119,19 +151,20 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
         layer.ff = ChunkedFF(layer.ff)
         if opts.fused_rope:
             layer.attn.set_processor(FusedRoPEAttention())
-    if opts.qkv_chunk or opts.ref_kv_blocks:
-        from .attention import configure_attention
-
-        configure_attention(
-            blocks, state, opts, device, stats, state.get("row_timestep_plan") + extra
-        )
     stats["attention"] = "dense-fused-rope" if opts.fused_rope else "dense"
     for key, module in model.named_children():
         if key != "transformer_blocks":
             module.to(device)
+    placement = None
+    if opts.qkv_chunk or opts.ref_kv_blocks or opts.joint_kv:
+        from .attention import configure_attention
+
+        placement = configure_attention(
+            blocks, state, opts, device, stats, state.get("row_timestep_plan") + extra
+        )
     setattr(pipe, name, model)
     try:
-        with stream_blocks(blocks, device, opts, stats):
+        with stream_blocks(blocks, device, opts, stats, placement=placement):
             block(pipe, state)
             if extra:
                 refine_video(pipe, block, state, opts, sigmas, extra)
