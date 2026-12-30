@@ -28,21 +28,65 @@ def _compress(w, mode):
 
 
 class PackedLinear(nn.Module):
-    def __init__(self, layer, mode, device):
+    def __init__(self, layer, mode, device, *, cached=None, kernel="auto", counters=None):
         super().__init__()
         self.mode = mode
+        self.kernel = kernel
+        self.counters = counters if counters is not None else {}
+        self.reuse = False
+        self.expanded = None
         self.in_features, self.out_features = layer.in_features, layer.out_features
         if mode == "w6a8" and self.in_features % 4:
             raise ValueError("W6 requires input width divisible by four")
         # Bound conversion workspace even for H3's large SwiGLU projections.
-        parts = [_compress(chunk.to(device), mode) for chunk in layer.weight.detach().split(512)]
-        weights, scales = zip(*parts)
-        self.register_buffer("packed", torch.cat(weights).cpu())
-        self.register_buffer("scale", torch.cat(scales).cpu())
+        if cached is None:
+            parts = [
+                _compress(chunk.to(device), mode) for chunk in layer.weight.detach().split(512)
+            ]
+            weights, scales = zip(*parts)
+            cached = torch.cat(weights).cpu(), torch.cat(scales).cpu()
+        self.register_buffer("packed", cached[0])
+        self.register_buffer("scale", cached[1])
         self.register_buffer("bias", None if layer.bias is None else layer.bias.detach().cpu())
 
+    def _count(self, name):
+        self.counters[name] = self.counters.get(name, 0) + 1
+
+    def _int8(self, x):
+        if self.expanded is not None:
+            self._count("chunk_reuse")
+            return F.linear(x, self.expanded)
+        if self.kernel != "torch" and x.is_cuda and x.dtype == torch.bfloat16 and x.numel():
+            try:
+                from . import kernels
+
+                # Small M can use one GEMM with tile-local dequantization.
+                # For long sequences, expand once and use the vendor BF16 GEMM.
+                if self.kernel == "gemm" or (
+                    self.kernel == "auto" and not self.reuse and x.numel() // self.in_features <= 64
+                ):
+                    y = kernels.linear(x, self.packed, self.scale)
+                    self._count("gemm")
+                    return y
+                weight = kernels.expand(self.packed, self.scale)
+                self._count("fused")
+                if self.reuse:
+                    self.expanded = weight
+                return F.linear(x, weight)
+            except (ImportError, RuntimeError) as exc:
+                if self.kernel != "auto" or isinstance(exc, torch.cuda.OutOfMemoryError):
+                    raise
+                self._count("fallback")
+                self.kernel = "torch"
+        self._count("torch")
+        weight = self.packed.to(x.dtype)
+        weight.mul_(self.scale.to(x.dtype))
+        return F.linear(x, weight)
+
     def forward(self, x):
-        if self.mode == "w6a8":
+        if self.mode == "int8":
+            y = self._int8(x)
+        elif self.mode == "w6a8":
             flat = x.reshape(-1, self.in_features)
             a_scale = flat.abs().amax(-1, keepdim=True).float().clamp_min(1e-12) / 127
             a = (flat.float() / a_scale).round_().clamp_(-127, 127).to(torch.int8)
@@ -61,13 +105,20 @@ class PackedLinear(nn.Module):
         return y if self.bias is None else y + self.bias.to(x.dtype)
 
 
-def quantize(block, mode, device):
-    if mode == "bf16":
-        return
-    for name, child in list(block.named_children()):
+def linear_layers(block, prefix=""):
+    for name, child in block.named_children():
         if name == "adaln_proj":
             continue
         if isinstance(child, nn.Linear):
-            setattr(block, name, PackedLinear(child, mode, device))
+            yield prefix + name, block, name, child
         else:
-            quantize(child, mode, device)
+            yield from linear_layers(child, prefix + name + ".")
+
+
+def quantize(block, mode, device, *, cached=None, kernel="auto", counters=None):
+    if mode == "bf16":
+        return
+    for key, parent, name, layer in list(linear_layers(block)):
+        data = None if cached is None else (cached[key + ".packed"], cached[key + ".scale"])
+        packed = PackedLinear(layer, mode, device, cached=data, kernel=kernel, counters=counters)
+        setattr(parent, name, packed)

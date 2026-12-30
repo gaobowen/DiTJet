@@ -1,6 +1,7 @@
 """Single-device H3 smoke benchmark. Select exactly one GPU with CUDA_VISIBLE_DEVICES."""
 
 import argparse
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -10,6 +11,7 @@ import numpy as np
 import torch
 
 from ditjet import Options, generate
+from ditjet.config import INT8_KERNELS
 
 PROMPT = (
     "A cinematic wildlife shot of a red fox walking slowly from left to right "
@@ -77,10 +79,20 @@ def main():
     parser.add_argument("--text-quantization", default=Options.text_quantization)
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--full-verify", action="store_true")
+    parser.add_argument("--int8-cache", type=Path)
+    parser.add_argument("--int8-kernel", choices=INT8_KERNELS, default=Options.int8_kernel)
     parser.add_argument("--seed", type=int, default=42)
     args = vars(parser.parse_args())
     root, output = args.pop("model_dir"), args.pop("output")
     image, refs = args.pop("image"), args.pop("reference")
+    inputs = [("first", image)] if image else []
+    inputs.extend(entry.split("=", 1) for entry in refs)
+    digests = []
+    for kind, path in inputs:
+        with Path(path).open("rb") as stream:
+            digests.append(
+                {"kind": kind, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
+            )
     limit = args.pop("allocator_mib")
     options = Options(**args)
     if torch.cuda.device_count() != 1:
@@ -104,7 +116,9 @@ def main():
     print(json.dumps(env), options, flush=True)
     start = time.perf_counter()
     report = generate(root, PROMPT, output, options=options, image=image, references=refs)
-    report.update(elapsed_s=time.perf_counter() - start, hardware=env, prompt=PROMPT)
+    report.update(
+        elapsed_s=time.perf_counter() - start, hardware=env, prompt=PROMPT, input_sha256=digests
+    )
     profile.write_text(json.dumps(report, indent=2) + "\n")
     report["media"] = check_media(output, options)
     profile.write_text(json.dumps(report, indent=2) + "\n")

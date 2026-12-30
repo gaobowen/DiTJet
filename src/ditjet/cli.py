@@ -4,8 +4,8 @@ import sys
 from pathlib import Path
 
 from .checkpoint import MANIFEST, download, required_files, verify
-from .config import MIB, MODES, Options
-from .engine import generate
+from .config import INT8_KERNELS, MIB, MODES, Options
+from .engine import generate, prequantize
 
 
 def doctor():
@@ -33,13 +33,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="ditjet")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("doctor", help="Inspect PyTorch and current GPU memory")
-    for command in ("download", "verify", "generate"):
+    for command in ("download", "verify", "generate", "prequantize"):
         p = commands.add_parser(command)
         p.add_argument("--model-dir", type=Path, default=Path("models/MiniMax-H3"))
         if command != "generate":
             p.add_argument("--workflow", choices=("t2va", "fl2va", "ref2va", "all"), default="t2va")
         if command == "download":
             p.add_argument("--dry-run", action="store_true")
+        if command == "prequantize":
+            p.add_argument("--int8-cache", type=Path, required=True)
     p = commands.choices["generate"]
     p.add_argument("--prompt", required=True)
     p.add_argument("--output", type=Path, required=True)
@@ -57,6 +59,8 @@ def main(argv=None):
         "--text-quantization", choices=MODES, default=Options.text_quantization, help="Qwen layers"
     )
     p.add_argument("--scratch", type=Path, help="File-back quantized layers here to reduce RAM use")
+    p.add_argument("--int8-cache", type=Path, help="Build or reuse persistent INT8 blocks")
+    p.add_argument("--int8-kernel", choices=INT8_KERNELS, default=Options.int8_kernel)
     p.add_argument("--no-prefetch", dest="prefetch", action="store_false")
     p.add_argument("--no-adaln-cache", dest="adaln_cache", action="store_false")
     p.add_argument("--full-verify", action="store_true", help="Rehash even unchanged weight shards")
@@ -65,6 +69,12 @@ def main(argv=None):
     try:
         if command == "doctor":
             print(json.dumps(doctor(), indent=2))
+        elif command == "prequantize":
+            print(
+                json.dumps(
+                    prequantize(args["model_dir"], args["int8_cache"], args["workflow"]), indent=2
+                )
+            )
         elif command == "generate":
             profile = args.pop("profile")
             if profile and (

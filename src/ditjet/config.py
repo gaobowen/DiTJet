@@ -3,6 +3,7 @@ from pathlib import Path
 
 MIB = 1024**2
 MODES = ("int8", "fp8", "w6a8", "bf16")
+INT8_KERNELS = ("auto", "torch", "fused", "gemm")
 
 
 @dataclass(frozen=True)
@@ -22,8 +23,12 @@ class Options:
     scratch: Path | None = None
     reference_image_short_edge: int | None = None
     full_verify: bool = False
+    int8_cache: Path | None = None
+    int8_kernel: str = "auto"
 
     def __post_init__(self):
+        if self.int8_kernel not in INT8_KERNELS:
+            raise ValueError(f"int8_kernel must be one of {INT8_KERNELS}")
         if self.quantization not in MODES:
             raise ValueError(f"quantization must be one of {MODES}")
         if self.text_quantization not in MODES:

@@ -83,9 +83,21 @@ class ChunkedFF(nn.Module):
     def forward(self, x):
         if x.size(1) <= self.chunk:
             return self.ff(x)
+        from .quant import PackedLinear
+
+        # A swap slot belongs to this block only until its forward hook returns.
+        # Keep at most this FFN's two dense projections across the token chunks.
+        linears = [m for m in self.ff.modules() if isinstance(m, PackedLinear) and m.mode == "int8"]
         result = torch.empty_like(x)
-        for dest, src in zip(result.split(self.chunk, 1), x.split(self.chunk, 1)):
-            dest.copy_(self.ff(src))
+        try:
+            for layer in linears:
+                layer.reuse = True
+            for dest, src in zip(result.split(self.chunk, 1), x.split(self.chunk, 1)):
+                dest.copy_(self.ff(src))
+        finally:
+            for layer in linears:
+                layer.reuse = False
+                layer.expanded = None
         return result
 
 

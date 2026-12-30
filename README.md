@@ -133,6 +133,49 @@ third-party quantized formats. Reduced precision can affect quality. Conversions
 and PCIe traffic can increase runtime. Free other GPU applications before
 trying an 8 GiB card, especially if it is also driving the desktop.
 
+### Reusing INT8 weights
+
+Choose a private cache directory on a fast local SSD outside the model tree.
+Generation with `--int8-cache` builds missing blocks on demand. You can also
+prepare the denoiser in advance on the selected CUDA device.
+
+```bash
+ditjet prequantize --workflow ref2va --int8-cache .ditjet/int8-cache
+ditjet generate --int8-cache .ditjet/int8-cache --int8-kernel auto \
+  --reference image=subject.png --reference-image-short-edge 512 \
+  --prompt "A fox walks across a sunlit stream. Forest ambience." \
+  --output outputs/stream.mp4 --profile outputs/stream.json
+```
+
+Use `--workflow t2va` for text or keyframes, `ref2va` for references, or
+`all` for both DiTs. Allow about 18 GiB per DiT. If you enable INT8 text
+conditioning, generation caches those layers separately. Keep the original
+checkpoint installed. Biases, norms, the refiner and AdaLN still use the
+verified source. The runtime maps INT8 weights and row scales directly from
+Safetensors. These blocks do not need additional `--scratch` files.
+
+Each cache key covers the component, source digests, pinned revision, PyTorch
+version and packing format. Up to four readers check file ownership, permissions,
+metadata, tensor names, shapes, dtypes and a CRC32 checksum per block. CRC32
+helps detect accidental corruption even when file timestamps stay unchanged.
+Damaged or changed entries are rebuilt individually. Keep the derived cache
+on trusted local storage. Use
+`--full-verify` with `generate` to rehash the source and rebuild selected
+INT8 entries, including after suspected silent disk corruption.
+
+### GPU dequantization
+
+On NVIDIA GPUs with Triton, `auto` selects the BF16 path by projection size.
+For long sequences, `fused` combines the INT8 cast and per-row scaling into
+one kernel followed by a BF16 linear operation. The feed-forward network
+keeps the two expanded weights only across chunks of one block invocation.
+For projections with at most 64 input rows and no chunk reuse, `auto` selects
+`gemm`, which performs dequantization inside a tiled matrix
+multiplication without a full BF16 weight buffer. The latter may change
+rounding. Use `--int8-kernel torch` for the previous eager implementation.
+Profiles count the actual kernels used, fallback calls and chunk reuse.
+Run `python benchmarks/int8.py` to measure each path on H3 projection shapes.
+
 ## Python
 
 ```python
@@ -173,8 +216,9 @@ HF_HUB_OFFLINE=1 python benchmarks/e2e.py --output outputs/benchmark.mp4 \
 `--allocator-mib` caps the PyTorch CUDA allocator for the benchmark. GPU
 contexts and memory used outside that allocator can increase device usage.
 
-To compare text-only runs, keep the MP4 and JSON files together. The comparison
-checks the input settings, GPU UUID and output file hashes. It reports
+Keep the MP4 and JSON files together when comparing runs. The comparison
+checks the input settings, GPU UUID, hashes of all conditioning media in
+order and output file hashes. It reports
 denoiser block swaps separately from stage duration. Swap traffic counts
 host-to-device weight uploads through swap buffers. Initial placement, runtime
 quantization and the small AdaLN tables are outside that counter. CUDA copy
@@ -214,6 +258,106 @@ scores indicate better predicted still-image quality on an approximate 0–100
 scale. It also compares frame timestamps, RGB SSIM and maximum 8-bit channel
 error against the first video. Identical outputs can have a modest MUSIQ
 score. These metrics do not assess motion naturalness, prompt fit or sound.
+
+For reference-image runs, use the original conditioning image to measure
+consistency independently of the baseline video. If a benchmark JSON file
+beside a video records image input hashes, scoring checks that the supplied
+reference matches one of them.
+
+```bash
+hf download facebook/dinov2-base config.json model.safetensors \
+  --revision f9e44c814b77203eaa57a6bdbbd535f21ede1415 \
+  --local-dir models/quality/dinov2-base
+python benchmarks/quality.py outputs/before.mp4 outputs/after.mp4 \
+  --reference-image subject.png --output outputs/quality-reference.json
+```
+
+The evaluator compares normalized [DINOv2 Base](https://huggingface.co/facebook/dinov2-base)
+CLS embeddings of the input and every frame using cosine similarity.
+Both use the 256-pixel short edge and 224-pixel center crop. The report
+contains every score, the mean, 5th percentile, and first and last values.
+Higher scores indicate more similar visual content. Background, cropping
+and viewpoint affect the scores. They do not establish subject identity.
+
+### Ref2VA results with INT8 caching and GPU dequantization
+
+Each row represents one generation on the same A100 PCIe 40 GB. The input
+was the first frame of the fox text benchmark, used as a reference with a
+512 px short edge. All runs used seed 42, 512 × 288, 124 frames, 49 denoising
+passes, INT8 DiT, BF16 text, no scratch and a 1536 MiB activation reserve.
+The baseline was `b362818`. SHA-256 receipts for source shards were already
+warm. The OS page cache was left in place. Timings cover `generate()` through
+MP4 export and exclude scoring. Preparation is part of the denoising stage.
+Both builds timed block preparation with CUDA synchronization at its boundaries.
+
+| PyTorch cap | Build | Prepare (s) | Denoise (s) | Total (s) | Allocated peak (MiB) | Device sample peak (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 6528 MiB | Baseline | 32.71 | 188.54 | 210.73 | 5800 | 6853 |
+| 6528 MiB | Reuse INT8 cache | 2.05 | 117.86 | 140.81 | 6003 | 6975 |
+| 7168 MiB | Baseline | 26.88 | 182.29 | 204.43 | 6169 | 7201 |
+| 7168 MiB | Build empty INT8 cache | 55.12 | 172.72 | 195.09 | 6373 | 7497 |
+| 7168 MiB | Reuse INT8 cache | 2.08 | 117.60 | 139.49 | 6373 | 7497 |
+| Uncapped | Baseline | 33.58 | 193.17 | 224.66 | 38866 | 39483 |
+| Uncapped | Reuse INT8 cache | 2.06 | 120.80 | 150.98 | 38866 | 39483 |
+
+The 50 Ref2VA blocks occupied 17.96 GiB on disk. Reusing all 50 cut total
+time by 31.8% with the 7168 MiB cap and 32.8% without a cap. The 7168 MiB
+runs each transferred 668.71 GiB through DiT swap buffers. Uncapped runs
+kept all DiT blocks resident. Each optimized run used 14,700 fused expansions
+and reused the resulting BF16 weights 29,400 times within feed-forward
+chunks. These long projections used the BF16 linear operation after expansion.
+
+Device samples include CUDA overhead and were taken every 500 ms. For a
+7 GiB whole-device target, `--allocator-mib 6528 --vram-mib 6528` left
+640 MiB for overhead and cut runtime by 33.2% with cache hits. Both sampled
+peaks stayed below 7168 MiB on this A100. Sampling can miss short peaks.
+Other devices and desktop applications can require different headroom.
+
+All seven MP4s had the same SHA-256. Across all 124 frames, RGB SSIM was
+1.000 and the maximum channel error was zero. Mean MUSIQ was 60.16
+(5th–95th percentiles 53.63–63.81). Mean DINOv2 cosine similarity to the
+original reference was 0.9525 with a 5th percentile of 0.9356, first-frame
+score of 0.9565 and last-frame score of 0.9385. This evaluation covers one
+reference, prompt and seed.
+
+With a 7168 MiB allocator limit, the sampled peak of anonymous host memory
+(`RssAnon` in `/proc/PID/status`) fell from 20.53 to 5.43 GiB. The process
+still accessed memory-mapped files. Its sampled peak RSS, including file
+pages, fell from 85.29 to 48.37 GiB. These numbers depend on available host
+RAM and page caching.
+
+To repeat the two paths in the current checkout with one device exposed,
+use the same reference image for both commands.
+
+```bash
+python benchmarks/e2e.py --allocator-mib 7168 --reference image=subject.png \
+  --reference-image-short-edge 512 --int8-kernel torch --output outputs/eager.mp4
+ditjet prequantize --workflow ref2va --int8-cache .ditjet/int8-cache
+python benchmarks/e2e.py --allocator-mib 7168 --reference image=subject.png \
+  --reference-image-short-edge 512 --int8-cache .ditjet/int8-cache \
+  --int8-kernel auto --output outputs/cached.mp4
+python benchmarks/compare.py outputs/eager.json outputs/cached.json
+python benchmarks/quality.py outputs/eager.mp4 outputs/cached.mp4 \
+  --reference-image subject.png --output outputs/quality-ref2va.json
+```
+
+### INT8 projection measurements
+
+Median GPU time in milliseconds over 20 iterations on an A100 PCIe 40 GB.
+These BF16 projections map 5376 input features to 7168 output features.
+The measurements exclude compilation and weight quantization.
+
+| Input rows | PyTorch | Fused cast and scale + BF16 linear | Dequantization inside GEMM |
+| ---: | ---: | ---: | ---: |
+| 32 | 0.700 | 0.204 | 0.120 |
+| 64 | 0.681 | 0.184 | 0.166 |
+| 1024 | 1.322 | 0.821 | 0.978 |
+| 4096 | 2.762 | 2.264 | 3.576 |
+
+Fused cast and scale matched the PyTorch output exactly in all six tested
+shapes, including both feed-forward projections. The maximum absolute
+difference for the tiled GEMM was 0.0078125. The crossover depends on the
+GPU and shapes. Use the microbenchmark to check it on a different card.
 
 ### Verification and swap measurements
 

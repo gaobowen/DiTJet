@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from runpy import run_path
 
@@ -42,3 +43,26 @@ def test_quality_rejects_misaligned_video(monkeypatch):
             1,
             lambda *args, **kw: torch.ones(1),
         )
+
+
+def test_reference_score_is_separate_from_baseline_similarity():
+    row = quality["summarize"](Path("x.mp4"), [65, 65], [1, 1], [0, 0], [0.8, 0.6])
+    assert row["ssim_rgb_mean"] == 1
+    assert row["reference_cosine"]["mean"] == pytest.approx(0.7)
+    assert row["reference_cosine"]["last"] == 0.6
+    with pytest.raises(ValueError, match="reference"):
+        quality["summarize"](Path("x.mp4"), [65, 65], [1, 1], [0, 0], [0.5])
+
+
+def test_reference_digest_checks_each_conditioning_image(tmp_path):
+    reference = tmp_path / "subject.png"
+    reference.write_bytes(b"one")
+    clips = [tmp_path / "before.mp4", tmp_path / "after.mp4"]
+    check = quality["reference_digest"]
+    digest = check(reference, clips)
+    profile = {"input_sha256": [{"kind": "image", "sha256": digest}]}
+    clips[1].with_suffix(".json").write_text(json.dumps(profile))
+    assert check(reference, clips) == digest
+    reference.write_bytes(b"two")
+    with pytest.raises(ValueError, match="Reference image differs"):
+        check(reference, clips)

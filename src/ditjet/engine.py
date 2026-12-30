@@ -2,6 +2,7 @@
 
 import gc
 import tempfile
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -9,20 +10,64 @@ from .checkpoint import MANIFEST, verify
 from .config import Options
 
 
-def _prepare_blocks(blocks, mode, device, scratch):
+def _prepare_blocks(blocks, mode, device, scratch, component, opts, stats):
     from safetensors.torch import load_file, save_file
 
-    from .quant import quantize
+    from .int8_cache import Int8Cache
+    from .quant import PackedLinear, quantize
 
     if mode == "bf16":
         return
-    for i, block in enumerate(blocks):
-        quantize(block, mode, device)
-        if scratch is not None:
+    start = time.perf_counter()
+    cache = None
+    counters = {}
+    if mode == "int8":
+        stats["int8_calls"] = counters
+        if opts.int8_cache:
+            cache = Int8Cache(opts.int8_cache, component, rebuild=opts.full_verify)
+            stats["int8_cache"] = cache.stats
+    entries = cache.read_blocks(blocks) if cache else [None] * len(blocks)
+    for i, (block, cached) in enumerate(zip(blocks, entries, strict=True)):
+        quantize(block, mode, device, cached=cached, kernel=opts.int8_kernel, counters=counters)
+        if cache and cached is None:
+            mapped = cache.write(i, block)
+            for key, layer in block.named_modules():
+                if isinstance(layer, PackedLinear):
+                    layer.packed = mapped[key + ".packed"]
+                    layer.scale = mapped[key + ".scale"]
+        elif cache is None and scratch is not None:
             # Let the OS reclaim compressed pages rather than swapping anonymous RAM.
             path = scratch / f"layer-{i}.safetensors"
             save_file(block.state_dict(), path)
             block.load_state_dict(load_file(path, backend="mmap"), assign=True)
+    stats["prepare_seconds"] = round(time.perf_counter() - start, 4)
+
+
+def prequantize(model_dir, cache_dir, workflow):
+    """Prepare the selected DiT partition(s) once, without running the decoders."""
+    import torch
+
+    from .models import load_module
+
+    root = Path(model_dir).resolve()
+    options = Options(int8_cache=Path(cache_dir))
+    if Path(cache_dir).resolve().is_relative_to(root):
+        raise ValueError("Choose a cache outside the source model directory")
+    if not torch.cuda.is_available():
+        raise RuntimeError("INT8 prequantization requires a CUDA device")
+    report = {"verify": verify(root, workflow, reuse=True)}
+    names = ["transformer_ref"] if workflow == "ref2va" else ["transformer"]
+    if workflow == "all":
+        names.append("transformer_ref")
+    with torch.inference_mode():
+        for name in names:
+            model = load_module(root / name)
+            stats = report[name] = {}
+            _prepare_blocks(
+                model.transformer_blocks, "int8", torch.device("cuda"), None, name, options, stats
+            )
+            del model
+    return report
 
 
 def _condition(pipe, block, state, model, device, opts, stats, scratch, vision):
@@ -40,7 +85,9 @@ def _condition(pipe, block, state, model, device, opts, stats, scratch, vision):
         model.model.visual.to(device)
     # The conditioner runs once, so converting it on every request can dominate
     # the time and host memory needed to stream the original BF16 weights.
-    _prepare_blocks(text.layers, opts.text_quantization, device, scratch)
+    _prepare_blocks(
+        text.layers, opts.text_quantization, device, scratch, "text_encoder", opts, stats
+    )
     pipe.text_encoder = model
     try:
         with stream_blocks(text.layers, device, opts, stats):
@@ -62,9 +109,9 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
     if opts.adaln_cache:
         stats["adaln_saved_bytes"] = cache_adaln(model, state.get("row_timestep_plan"), device)
     blocks = model.transformer_blocks
+    _prepare_blocks(blocks, opts.quantization, device, scratch, name, opts, stats)
     for layer in blocks:
         layer.ff = ChunkedFF(layer.ff)
-    _prepare_blocks(blocks, opts.quantization, device, scratch)
     for key, module in model.named_children():
         if key != "transformer_blocks":
             module.to(device)
@@ -235,6 +282,8 @@ def generate(
 
     opts = options or Options()
     root, output = Path(model_dir).resolve(), Path(output).resolve()
+    if opts.int8_cache and Path(opts.int8_cache).resolve().is_relative_to(root):
+        raise ValueError("Choose a cache outside the source model directory")
     if output.suffix.lower() != ".mp4" or output.is_relative_to(root):
         raise ValueError("Choose a .mp4 output outside the model directory")
     if output.exists():
@@ -247,7 +296,7 @@ def generate(
         "workflow": workflow,
         "revision": MANIFEST["revision"],
         "device": torch.cuda.get_device_name(),
-        "options": {**asdict(opts), "scratch": str(opts.scratch) if opts.scratch else None},
+        "options": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(opts).items()},
         "frames": opts.aligned_frames,
         "stages": {},
     }
