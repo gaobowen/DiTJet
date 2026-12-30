@@ -68,3 +68,66 @@ def linear(x, packed, scale):
     grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
     _w8a16[grid](x.contiguous(), packed, scale, out, m, n, k, bm, bn, 64, num_warps=4, num_stages=3)
     return out
+
+
+@triton.jit
+def _rope_pair(Q, K, C, S, OQ, OK, N, D: tl.constexpr, R: tl.constexpr, BLOCK: tl.constexpr):
+    # One CTA handles a contiguous group of channels in one token. Load both
+    # halves explicitly to allow non-power-of-two rotary widths.
+    row = tl.program_id(0)
+    lane = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    col = lane % D
+    valid = lane < N
+    rotated = col < R
+    opposite = tl.where(col < R // 2, R // 2, -(R // 2))
+    index = row * N + lane
+    other = index + tl.where(rotated, opposite, 0)
+    angle = row * R + col
+    c = tl.load(C + angle, mask=rotated, other=1.0).to(tl.bfloat16).to(tl.float32)
+    s = tl.load(S + angle, mask=rotated, other=0.0).to(tl.bfloat16).to(tl.float32)
+    s = tl.where(col < R // 2, -s, s)
+    q = tl.load(Q + index, mask=valid, other=0.0).to(tl.float32)
+    k = tl.load(K + index, mask=valid, other=0.0).to(tl.float32)
+    q2 = tl.load(Q + other, mask=valid, other=0.0).to(tl.float32)
+    k2 = tl.load(K + other, mask=valid, other=0.0).to(tl.float32)
+    # Preserve the two intermediate BF16 roundings of the eager calculation.
+    qr = (q * c).to(tl.bfloat16).to(tl.float32) + (q2 * s).to(tl.bfloat16).to(tl.float32)
+    kr = (k * c).to(tl.bfloat16).to(tl.float32) + (k2 * s).to(tl.bfloat16).to(tl.float32)
+    tl.store(OQ + index, tl.where(rotated, qr, q), mask=valid)
+    tl.store(OK + index, tl.where(rotated, kr, k), mask=valid)
+
+
+def rope_pair(q, k, cos, sin):
+    if q.ndim != 4 or q.shape != k.shape or q.shape[0] != 1 or not q.is_cuda:
+        raise ValueError("Expected a single CUDA H3 Q/K pair")
+    _, rows, heads, d = q.shape
+    r = cos.shape[-1]
+    if (
+        not 0 < r <= d
+        or r % 2
+        or cos.shape != (rows, r)
+        or cos.shape != sin.shape
+        or any(v.device != q.device for v in (cos, sin, k))
+        or q.dtype != torch.bfloat16
+        or k.dtype != q.dtype
+    ):
+        raise ValueError("Expected aligned BF16 Q/K and rotary angles")
+    oq = torch.empty_like(q, memory_format=torch.contiguous_format)
+    ok = torch.empty_like(oq)
+    width = heads * d
+    _rope_pair[(rows, triton.cdiv(width, 512))](
+        q.contiguous(),
+        k.contiguous(),
+        cos.contiguous(),
+        sin.contiguous(),
+        oq,
+        ok,
+        width,
+        d,
+        r,
+        512,
+        num_warps=4,
+        # FP contraction can bypass one BF16 product rounding on Ampere.
+        enable_fp_fusion=False,
+    )
+    return oq, ok

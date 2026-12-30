@@ -3,8 +3,8 @@ import json
 import sys
 from pathlib import Path
 
-from .checkpoint import MANIFEST, download, required_files, verify
-from .config import INT8_KERNELS, MIB, MODES, Options
+from .checkpoint import EXPORTS, MANIFEST, download, extra_weights, required_files, verify
+from .config import DENOISERS, INT8_KERNELS, MIB, MODES, SAMPLERS, VIDEO_DECODERS, Options
 from .engine import generate, prequantize
 
 
@@ -36,14 +36,44 @@ def main(argv=None):
     for command in ("download", "verify", "generate", "prequantize"):
         p = commands.add_parser(command)
         p.add_argument("--model-dir", type=Path, default=Path("models/MiniMax-H3"))
+        if command != "prequantize":
+            p.add_argument("--denoiser", choices=DENOISERS, default=Options.denoiser)
+            p.add_argument("--video-decoder", choices=VIDEO_DECODERS, default=Options.video_decoder)
+            p.add_argument(
+                "--weights-dir",
+                type=Path,
+                default=Options.weights_dir,
+                help="Local root for pinned ConvRot exports",
+            )
         if command != "generate":
-            p.add_argument("--workflow", choices=("t2va", "fl2va", "ref2va", "all"), default="t2va")
+            p.add_argument("--workflow", choices=("t2va", "fl2va", "ref2va", "all"))
         if command == "download":
             p.add_argument("--dry-run", action="store_true")
         if command == "prequantize":
             p.add_argument("--int8-cache", type=Path, required=True)
     p = commands.choices["generate"]
+    p.add_argument(
+        "--sampler",
+        choices=SAMPLERS,
+        default=Options.sampler,
+        help="Omit --steps for res20 (20 passes) and FastH3 pdd8 (8 passes)",
+    )
     p.add_argument("--prompt", required=True)
+    p.add_argument(
+        "--fused-rope", action="store_true", help="Fuse dense Q/K rotary embeddings with Triton"
+    )
+    p.add_argument(
+        "--refine-steps",
+        type=int,
+        default=Options.refine_steps,
+        help="Extra same-size video Euler passes on H3",
+    )
+    p.add_argument(
+        "--refine-sigma",
+        type=float,
+        default=Options.refine_sigma,
+        help="Starting noise fraction for refinement",
+    )
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--image", type=Path)
     p.add_argument("--last-image", type=Path)
@@ -66,6 +96,8 @@ def main(argv=None):
     p.add_argument("--full-verify", action="store_true", help="Rehash even unchanged weight shards")
     args = vars(parser.parse_args(argv))
     command = args.pop("command")
+    if "workflow" in args and args["workflow"] is None:
+        args["workflow"] = "ref2va" if args.get("denoiser") in EXPORTS else "t2va"
     try:
         if command == "doctor":
             print(json.dumps(doctor(), indent=2))
@@ -81,6 +113,10 @@ def main(argv=None):
                 profile.exists()
                 or profile.resolve() == args["output"].resolve()
                 or profile.resolve().is_relative_to(args["model_dir"].resolve())
+                or (
+                    extra_weights(args["denoiser"], args["video_decoder"])
+                    and profile.resolve().is_relative_to(args["weights_dir"].resolve())
+                )
             ):
                 raise ValueError("Choose a new profile file outside the model directory")
             inputs = {
@@ -94,10 +130,13 @@ def main(argv=None):
                 profile.write_text(json.dumps(report, indent=2) + "\n")
             print(inputs["output"])
         else:
-            size = sum(x["size"] for x in required_files(args["workflow"]).values())
+            files = required_files(args["workflow"], args["denoiser"])
+            size = sum(x["size"] for x in files.values())
             print(f"{MANIFEST['repo']}@{MANIFEST['revision']}  {size / 2**30:.2f} GiB")
+            for extra in extra_weights(args["denoiser"], args["video_decoder"]).values():
+                print(f"{extra['repo']}@{extra['revision']}  {extra['size'] / 2**30:.2f} GiB")
             if not args.pop("dry_run", False):
-                (download if command == "download" else verify)(args["model_dir"], args["workflow"])
+                (download if command == "download" else verify)(args.pop("model_dir"), **args)
                 print("Verified.")
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"ditjet: {exc}", file=sys.stderr)

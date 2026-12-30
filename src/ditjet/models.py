@@ -172,3 +172,23 @@ def cache_adaln(model, row_plan, device):
 
     model.register_forward_pre_hook(select, with_kwargs=True)
     return saved
+
+
+class FusedRoPEAttention:
+    """Full single-document SDPA with a shared Q/K positional rotation launch."""
+
+    def __call__(self, attn, hidden_states, rotary_emb=None, attention_mask=None):
+        from .kernels import rope_pair
+
+        if attn.fused_projections:
+            q, k, v = attn.to_qkv(hidden_states).chunk(3, dim=-1)
+        else:
+            q, k, v = (proj(hidden_states) for proj in (attn.to_q, attn.to_k, attn.to_v))
+        q, k, v = (tensor.unflatten(-1, (-1, attn.head_dim)) for tensor in (q, k, v))
+        q, k = attn.norm_q(q), attn.norm_k(k)
+        if rotary_emb is not None:
+            q, k = rope_pair(q, k, *rotary_emb)
+        result = torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=attention_mask
+        )
+        return attn.to_out[1](attn.to_out[0](result.transpose(1, 2).flatten(2)))

@@ -1,7 +1,6 @@
-"""Numerical checks for the offline comparison, independent of downloaded weights."""
+"""Numerical checks for standalone H3 sampling and ConvRot loading."""
 
 import json
-from pathlib import Path
 
 import pytest
 import torch
@@ -9,12 +8,10 @@ from safetensors.torch import save_file
 
 
 @pytest.fixture
-def modules(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
-    import h3_convrot
-    import r2v
+def modules():
+    from ditjet import convrot, sampling
 
-    return r2v, h3_convrot
+    return sampling, convrot
 
 
 @pytest.mark.parametrize("shift", [3, 12])
@@ -26,7 +23,7 @@ def test_pdd_reconstructs_offset_heads_and_integrates(modules, shift):
     packed[1:] -= heads[0]
     grid = r2v.pdd_grid(shift)
     result = omni.fuse_heads(packed.flatten(0, 1), grid)
-    schedule = r2v.schedule("omniref", shift)
+    schedule = r2v.schedule("pdd8", shift)
     schedule.set_timesteps(9)
     assert len(schedule.timesteps) == 8
     assert schedule.sigmas[0].item() == pytest.approx(0.999)
@@ -39,10 +36,9 @@ def test_pdd_reconstructs_offset_heads_and_integrates(modules, shift):
 
 
 @pytest.mark.parametrize("shift", [3, 12])
-@pytest.mark.parametrize("recipe", ["r2v", "h3-r2v"])
-def test_res_against_packed_clock(modules, shift, recipe):
+def test_res_against_packed_clock(modules, shift):
     r2v, _ = modules
-    sampler = r2v.schedule(recipe, shift)
+    sampler = r2v.schedule("res20", shift)
     sampler.set_timesteps(21)
     sample = torch.tensor([0.7])
     packed = sample.double()
@@ -84,9 +80,9 @@ def test_small_convrot_mapping(tmp_path, modules, recipe):
     from ditjet import Options
     from ditjet.models import cache_adaln, cache_prompt
 
-    r2v, omni = modules
+    _, omni = modules
     pdd = recipe == "omniref"
-    n_steps = r2v.PRESETS[recipe][0]
+    n_steps = 8 if pdd else 20
     torch.manual_seed(17)
     cfg = {
         "num_attention_heads": 2,
@@ -153,7 +149,7 @@ def test_small_convrot_mapping(tmp_path, modules, recipe):
         "row_timestep_plan": times,
     }
     info = {}
-    model = omni.load_convrot(tmp_path, path, state, info, r2v.pdd_grid if pdd else None)
+    model = omni.load_convrot(tmp_path, path, state, info, omni=pdd)
     assert state["latents"][0, 0] == 1
     assert state["latents"][1, 0] == (0.999 if pdd else 1.0)
     prompt = torch.randn(1, 2, 32, dtype=torch.bfloat16)
@@ -178,3 +174,55 @@ def test_small_convrot_mapping(tmp_path, modules, recipe):
         assert torch.isfinite(v).all() and torch.isfinite(a).all()
     calls = info["omniref" if pdd else "h3_r2v"]["int8_calls"]
     assert calls["torch"] == n_steps * 4 + (4 if pdd else 0)
+
+
+def test_generate_cli_options(monkeypatch, tmp_path):
+    from ditjet import cli
+    from ditjet.config import FASTH3
+
+    seen = []
+    monkeypatch.setattr(cli, "generate", lambda **kw: seen.append(kw["options"]))
+    gen = ["generate", "--prompt", "river", "--output", str(tmp_path / "out.mp4")]
+    assert cli.main(gen) == 0
+    assert cli.main([*gen, "--sampler", "res20"]) == 0
+    assert cli.main([*gen, "--denoiser", FASTH3, "--reference", "image=fox.png"]) == 0
+    assert [(o.sampler, o.steps) for o in seen] == [("euler", 50), ("res20", 21), ("pdd8", 9)]
+    assert seen[2].reference_image_short_edge == 512
+
+
+def test_reject_mismatched_settings(tmp_path):
+    from ditjet import Options, generate
+    from ditjet.config import FASTH3
+
+    for bad in [
+        {"denoiser": FASTH3, "sampler": "res20"},
+        {"denoiser": FASTH3, "steps": 21},
+        {"denoiser": FASTH3, "int8_cache": tmp_path},
+        {"denoiser": FASTH3, "quantization": "fp8"},
+        {"sampler": "res20", "steps": 50},
+        {"sampler": "pdd8"},
+        {"sampler": "other"},
+        {"denoiser": "foreign"},
+    ]:
+        with pytest.raises(ValueError):
+            Options(**bad)
+    with pytest.raises(ValueError, match="reference"):
+        generate(tmp_path / "h3", "river", tmp_path / "out.mp4", options=Options(denoiser=FASTH3))
+
+
+def test_sampler_reset_and_dense_limit(modules):
+    sampling, convrot = modules
+    res = sampling.schedule("res20", 12)
+    with pytest.raises(ValueError):
+        res.set_timesteps(20)
+    for _ in range(2):
+        res.set_timesteps(21)
+        assert res.previous is None and res.step_index == 0
+        y = res.step(torch.ones(1), res.timesteps[0], torch.zeros(1)).prev_sample
+        torch.testing.assert_close(y, (res.sigmas[0] - res.sigmas[1]).view(1))
+        assert res.step_index == 1
+    with pytest.raises(ValueError):
+        sampling.schedule("pdd8", 3).set_timesteps(21)
+    state = {"row_timestep_plan": [(None, torch.empty(convrot.SPARSE_THRESHOLD))]}
+    with pytest.raises(ValueError, match="packed tokens"):
+        convrot.load_convrot(None, None, state, {}, omni=True)

@@ -89,6 +89,107 @@ HF_HUB_OFFLINE=1 ditjet generate \
 - To use more of a 40 GiB card, try `--vram-mib 35840 --reserve-mib 6144`.
   Larger canvases and references require more activation memory.
 
+### FastH3 OmniRef and RES 20
+
+The default remains 49 Euler passes. Use `--sampler res20` for 20 multistep
+updates on H3. Use `--denoiser fasth3-omniref-r2v` for FastVideo's distilled
+reference model. It automatically selects eight PDD steps. Omit `--steps`
+for both fixed schedules. The internal node counts are 21 and 9 respectively.
+FastH3 and RES require different sampling rules and cannot be combined.
+
+```bash
+ditjet download --denoiser fasth3-omniref-r2v --dry-run
+ditjet download --denoiser fasth3-omniref-r2v
+prompt="A red fox walks through a stream, splashing water with its paws."
+ditjet generate --denoiser fasth3-omniref-r2v --reference image=subject.png \
+  --prompt "$prompt" --vram-mib 6528 --output outputs/fast.mp4 --profile outputs/fast.json
+
+# RES uses the original H3 checkpoint. Reuse the INT8 block cache if available.
+ditjet download --workflow ref2va
+ditjet generate --sampler res20 --reference image=subject.png \
+  --reference-image-short-edge 512 --int8-cache .ditjet/int8-cache \
+  --prompt "$prompt" --vram-mib 6528 --output outputs/res.mp4 --profile outputs/res.json
+```
+
+The Python API accepts `Options(denoiser="fasth3-omniref-r2v")` or
+`Options(sampler="res20", reference_image_short_edge=512)` in the same
+`generate(..., references=["image=subject.png"], options=...)` call.
+For the other pinned H3 INT8 export, use `--denoiser h3-convrot` with
+`download`, `verify` or `generate`. Its default sampler is RES 20.
+
+Both ConvRot variants require references and default to a 512 px reference
+short edge. They already contain packed INT8 projections. Omit `--int8-cache`.
+The CLI reads their pinned files from `--weights-dir` (default
+`models/h3-comparison`) and shared H3 components from `--model-dir`.
+Only `transformer_ref/config.json` is needed from the original denoiser.
+An existing full H3 installation works without removing anything.
+
+FastH3 currently supports dense attention below 12,288 packed tokens.
+The limit includes conditioning inputs. Reduce resolution, reference size
+or clip length if it is exceeded. The profile reports the packed length.
+The first check hashes the entire export and stores a separate receipt
+outside both model directories. Inspect `stages.verify.denoiser` for
+per-export time, bytes and hits. To rescan the selected files explicitly,
+use `ditjet verify --denoiser fasth3-omniref-r2v`.
+
+### Sol INT8 video decoding
+
+Select `--video-decoder sol-int8` independently of the denoiser. The
+[Sol workflow](https://github.com/sepiablue-ai/ComfyUI-FastH3-OmniRef-Accel/blob/main/workflows/fasth3_omniref_accel_sol.api.json)
+uses a separate decoder on the final video latents. DiTJet keeps its own H3
+reference encoder, eight FastH3 updates and audio path. The example isolates
+the decoder at native resolution. It omits the workflow's staged resizing,
+LBH upscaler, Real-ESRGAN and NVENC.
+
+```bash
+ditjet download --denoiser fasth3-omniref-r2v --video-decoder sol-int8
+ditjet generate --denoiser fasth3-omniref-r2v --video-decoder sol-int8 \
+  --reference image=subject.png --prompt "$prompt" --vram-mib 6528 \
+  --output outputs/sol.mp4 --profile outputs/sol.json
+```
+
+The [INT8 ConvRot checkpoint](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e/vae)
+adds 1.85 GiB under `--weights-dir`. Verification pins the file size,
+revision and SHA-256. DiTJet reads only its decoder and post-quantization
+weights. The [Sol architecture](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE)
+uses 24 blocks with alternating 5 × 16 × 16 windows and shared tokens.
+Windows of equal size run together without a padded attention mask. Sol
+processes the entire clip, so activation memory grows with the clip size.
+`--tile` still controls the H3 encoder. It has no effect on Sol decoding.
+
+### Experimental H3 refinement and attention
+
+The **Fine** experiment here combines H3 RES 20 with three additional Euler
+passes at the same resolution. It uses the base checkpoint. We chose an
+initial noise fraction of 0.2 and a linear schedule down to zero, inspired
+by the [same-size refinement option in Mie-Tela](https://github.com/MieMieeeee/ComfyUI-Mie-Tela#sampling-settings).
+Only generated video rows receive new noise and updates. The audio and
+conditioning rows stay fixed. FastH3's distilled heads are limited to the
+first eight passes, so select H3 for refinement.
+
+```bash
+ditjet generate --sampler res20 --fused-rope --refine-steps 3 --refine-sigma 0.2 \
+  --reference image=subject.png --reference-image-short-edge 512 \
+  --int8-cache .ditjet/int8-cache --vram-mib 6528 --prompt "$prompt" \
+  --output outputs/fine.mp4 --profile outputs/fine.json
+```
+
+The optional `--fused-rope` path applies Q and K rotations together with
+Triton before full SDPA. It keeps all video, text and audio tokens. This
+is a CUDA optimization for dense attention. The model-specific sparse
+backends described in [Ascend-H3](https://github.com/Huage001/Ascend-H3#models)
+and Tela's Spark runtime are outside this experiment. Omit both refinement
+arguments to test the attention change alone. The Python API accepts the
+same options with underscores, e.g. `Options(sampler="res20", fused_rope=True,
+refine_steps=3, refine_sigma=0.2, reference_image_short_edge=512)`.
+Defaults keep the original decoder, attention processor and one sampling pass.
+
+Profiles report total forward calls in `steps`, the first pass in `sigmas`
+and the optional second schedule in `stages["denoise.denoise"].refinement`.
+Use `python benchmarks/rope.py --output outputs/rope.json` on one visible
+CUDA GPU to test paired rotary operations and rotation plus SDPA separately.
+The benchmark checks exact BF16 outputs before timing each pair.
+
 ### Memory controls
 
 The engine maps checkpoint shards and loads components by stage. It releases
@@ -386,11 +487,157 @@ python benchmarks/quality.py outputs/{ditjet,r2v,h3-r2v,omniref}-42.mp4 \
 ```
 
 For the uncapped run on a 40 GB A100, drop `--allocator-mib` and set
-`--vram-mib 40960`. The profiler records the actual denoiser in
-`weight_format` and `assets`. For prepacked ConvRot weights, the internal
-`options.quantization` stays at `bf16` to skip a second round of packing.
+`--vram-mib 40960`. The harness calls the public `generate` API. It records
+the actual denoiser in `options.denoiser`, `weight_format` and, for external
+weights, `denoiser_weights`. Use `with_extra_sha256_s` for the full measured
+time. For comparison with older reports, `elapsed_s` excludes the separate
+ConvRot verification. Use `--prompt` to test another action.
 
-#### A100 PCIe 40 GB measurements
+#### Motion and physical plausibility
+
+Run these optional diagnostics separately after generation. The vision
+judge uses all 64 Qwen3-VL layers in the H3 checkpoint and streams blocks
+on one 40 GB GPU. Its memory use is independent of the generation budget.
+
+```bash
+mkdir -p models/quality
+curl -fL https://download.pytorch.org/models/raft_large_C_T_SKHT_V2-ff5fadd5.pth \
+  -o models/quality/raft_large_C_T_SKHT_V2-ff5fadd5.pth
+python benchmarks/motion.py outputs/{ditjet,r2v,omniref}-42.mp4 --output outputs/flow.json
+python benchmarks/physics.py --group outputs/{omniref,ditjet,r2v}-42.mp4 \
+  --output outputs/physical-preference.json
+```
+
+- The motion test checks the [RAFT](https://arxiv.org/abs/2003.12039)
+  checkpoint digest, decodes all frames,
+  estimates bidirectional flow, masks occlusions and compares RGB along
+  corresponding trajectories. It records mean speed (px/frame), flow
+  change (px/frame²), visibility and warp errors for every pair or triplet.
+  `residual_speed_px` subtracts the component-wise median displacement of
+  visible pixels to approximate camera translation. Zoom, rotation, parallax
+  and moving backgrounds remain. The result includes the entire scene.
+  The [temporal warping error](https://openaccess.thecvf.com/content_ECCV_2018/papers/Wei-Sheng_Lai_Real-Time_Blind_Video_ECCV_2018_paper.pdf)
+  measures appearance stability. Static clips can score well. Camera motion,
+  reflections and occlusion affect these numbers.
+- The local judge compares the first video in each group against each other
+  video, in both presentation orders. The two rubrics target gait and
+  water contact in the fox scene. It samples 32 frames and conditions on
+  A/B answers. Disagreement across orders or less than half of the answer
+  probability on A/B in either order yields an abstention. An additional
+  shuffled-frame control checks temporal sensitivity. Exclude any rubric
+  with `controls.<rubric>.all_passed` set to false. These are custom
+  diagnostics using the model's own conditioner, with no independent human
+  calibration. The judge currently verifies the full original Ref2VA
+  installation even when assessing an exported model's output.
+
+#### Comparing Sol, full attention and refinement
+
+Reuse the reference and caches above. Download the Sol weights first.
+Run these commands with one visible GPU. To measure the uncapped case
+on a 40 GB A100, replace both memory flags with `--vram-mib 40960`.
+
+```bash
+run_h3_case() {
+  name="$1"
+  shift
+  python benchmarks/r2v.py --reference "$reference" --seed 42 \
+    --allocator-mib 6528 --vram-mib 6528 --output "outputs/$name.mp4" "$@"
+}
+run_h3_case fast-base --recipe omniref
+run_h3_case fast-sol --recipe omniref --video-decoder sol-int8
+run_h3_case res-base --recipe r2v
+run_h3_case res-fused --recipe r2v --fused-rope
+run_h3_case res-fine --recipe r2v --fused-rope --refine-steps 3 --refine-sigma 0.2
+python benchmarks/compare.py outputs/res-base.json outputs/res-fused.json
+python benchmarks/quality.py outputs/fast-{base,sol}.mp4 --reference-image "$reference" \
+  --output outputs/sol-quality.json
+python benchmarks/quality.py outputs/res-{base,fused,fine}.mp4 --reference-image "$reference" \
+  --output outputs/fine-quality.json
+python benchmarks/motion.py outputs/fast-{base,sol}.mp4 outputs/res-{base,fused,fine}.mp4 \
+  --output outputs/sol-fine-motion.json
+```
+
+Use `compare.py` for numerically equivalent optimizations. It rejects changes to
+decoder weights or refinement settings. Use direct quality and motion reports
+for those comparisons. SSIM is relative to the first input of each invocation.
+
+Single warm-cache runs with seed 42 on the A100 PCIe 40 GB used the same
+walking prompt, 512 × 288 resolution, 124 frames and 512 px reference short
+edge as the cache test. The original RES row is from that test. Total time
+covers verification through MP4 export. The two memory settings produced
+identical MP4 files for each recipe.
+
+| Recipe | 7 GiB (s) | Uncapped (s) | 7 GiB sampled peak (MiB) | MUSIQ | DINOv2 | Residual px/frame | Warp MAE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| FastH3 PDD 8 | 41.06 | 51.06 | 6877 | 66.84 | 0.9523 | 1.021 | 3.536 |
+| FastH3 PDD 8 + Sol | 37.14 | 46.88 | 6877 | 67.07 | 0.9564 | 1.076 | 3.586 |
+| H3 RES 20 | 75.73 | 84.68 | 6971 | 60.42 | 0.9500 | 1.856 | 3.611 |
+| H3 RES 20 + fused RoPE | 75.51 | 84.34 | 7063 | 60.42 | 0.9500 | 1.856 | 3.611 |
+| H3 RES 20 + fused RoPE + 3 refine steps | 82.65 | 91.02 | 7063 | 60.27 | 0.9512 | 1.982 | 3.563 |
+
+With the lower memory budget, Sol reduced decode time from 7.49 s to
+2.17 s and peak allocated memory during decode from 5287 to 2819 MiB.
+Other stages determined the overall peak. The audio stream stayed identical.
+RGB SSIM between the two decoder outputs was 0.8504. Refinement also
+preserved audio and changed the rendered frames. Its score changes are
+too small to establish a quality advantage on one clip.
+
+The 6712-token, 56-head BF16 microbenchmark measured 3.284 → 0.332 ms
+for rotary embedding and 10.234 → 7.902 ms including SDPA (medians of
+30 paired iterations, excluding projections and Q/K normalization).
+The end-to-end difference was below 0.5% for both RES 20 runs. Enabling
+only fused RoPE preserved the complete MP4 digest in both cases.
+
+#### Public API and verification cache measurements
+
+Single runs on one A100 PCIe 40 GB with the same fox image, prompt, seed
+42, 512 × 288 output, 124 frames, BF16 text encoder and original VAEs.
+The baseline is the standalone benchmark in `c9687a9`. Both builds reused
+the original H3 receipts and the H3 INT8 block cache. Timings include
+verification through export and exclude interpreter startup, downloads,
+the initial creation of H3 caches and separate scoring.
+
+| Target | Denoiser and sampling | Before (s) | After, cache hit (s) | After peak (MiB) | MUSIQ | DINOv2 cosine |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 7 GiB | H3 Euler 49 | 135.37 | 136.99 | 6975 | 60.16 | 0.9525 |
+| 7 GiB | H3 RES 20 | 75.59 | 75.73 | 6971 | 60.42 | 0.9500 |
+| 7 GiB | FastH3 PDD 8 | 92.84 | 40.58 | 6877 | 66.84 | 0.9523 |
+| Uncapped | H3 Euler 49 | 145.61 | 147.69 | 39483 | 60.16 | 0.9525 |
+| Uncapped | H3 RES 20 | 84.96 | 84.68 | 39483 | 60.42 | 0.9500 |
+| Uncapped | FastH3 PDD 8 | 102.02 | 51.55 | 39483 | 66.84 | 0.9523 |
+
+All six matched pairs had identical MP4 digests. The first FastH3 run with
+no export receipt took 92.90 s at the 7 GiB target. The 20.69 GiB file took
+51.99 s to hash and 0.32 ms to check on a subsequent hit. Total warm
+verification including shared H3 files took 47 ms. This optimization avoids
+repeated file reads. The number of denoising passes is unchanged. Differences
+of a few seconds on one run are insufficient to establish a speed change.
+
+#### Motion results for the fox reference
+
+The 7 GiB runs use a 6528 MiB allocator cap and placement target, leaving
+room for the CUDA context. Peak usage sampled every 500 ms stayed below
+7168 MiB. The walking comparison averages seeds 42, 43 and 44. Seed 42
+was regenerated for the three recipes above. The other clips and the H3
+ConvRot control are from the earlier run. All motion statistics were
+measured together, counting each distinct MP4 once.
+
+| Walking recipe | MUSIQ | DINOv2 | Flow (px/frame) | After translation (px/frame) | RGB warp MAE (0–255) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H3 Euler 49 | 61.72 | 0.9543 | 3.62 | 2.03 | 3.60 |
+| H3 RES 20 | 62.47 | 0.9526 | 3.46 | 1.87 | 3.58 |
+| H3 ConvRot RES 20 | 61.55 | 0.9535 | 3.49 | 1.89 | 3.54 |
+| FastH3 PDD 8 | 66.46 | 0.9508 | 1.96 | 1.06 | 3.71 |
+
+FastH3 showed less motion in all three pairs with H3 RES 20. Warp MAE
+varied by seed. Neither metric establishes physical correctness. On two
+additional seeds (42 and 43) with a fixed-camera leap prompt, both recipes
+showed water spray but neither produced a clear four-paw airborne phase
+in the reviewed frames. The judge preferred original over shuffled frames
+in both orders for 0/3 gait controls and 1/3 contact controls. We excluded
+both votes. These observations are specific to one reference and two prompts.
+
+#### Earlier standalone comparison (c9687a9)
 
 Each 7 GiB row averages seeds 42, 43 and 44. Each uncapped row uses seed 42
 only. The input was the same fox reference and prompt as in the cache test,

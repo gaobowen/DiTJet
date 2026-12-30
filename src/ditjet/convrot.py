@@ -15,7 +15,8 @@ from safetensors.torch import load_file
 from torch import nn
 from torch.nn import functional as F
 
-from ditjet.quant import PackedLinear
+from .quant import PackedLinear
+from .sampling import pdd_grid
 
 # The pinned short-clip template falls back to dense attention below this length.
 SPARSE_THRESHOLD = 12_288
@@ -35,7 +36,7 @@ def rotation(group):
 class RotatedLinear(PackedLinear):
     def __init__(self, packed, scale, group, counters):
         n, k = packed.shape
-        if k % group or scale.shape != (n, 1):
+        if group not in (16, 64, 256) or k % group or scale.shape != (n, 1):
             raise ValueError("Invalid ConvRot weight shape")
         linear = nn.Linear(k, n, bias=False, device="meta")
         super().__init__(linear, "int8", "cpu", cached=(packed, scale), counters=counters)
@@ -179,11 +180,12 @@ def _block(block, weights, key, counters, *, refiner, omni):
         block.adaln_proj = Modulation(weights, key + ".adaln_proj")
 
 
-def load_convrot(root, path, state, report, pdd_grid=None):
-    omni = pdd_grid is not None
+def load_convrot(root, path, state, report, *, omni, kernel="auto"):
     tokens = state.get("row_timestep_plan")[0][1].numel()
     if omni and tokens >= SPARSE_THRESHOLD:
-        raise ValueError("The OmniRef benchmark implements only the short-clip dense path")
+        raise ValueError(
+            "OmniRef requires fewer than 12288 packed tokens. Reduce dimensions or reference size."
+        )
     counters = {}
     info = report["omniref" if omni else "h3_r2v"] = {
         "packed_tokens": tokens,
@@ -223,4 +225,7 @@ def load_convrot(root, path, state, report, pdd_grid=None):
         latent[state.get(f"num_condition_{kind}_rows") :].mul_(grid[0].item())
     if data or any(t.is_meta for t in (*model.parameters(), *model.buffers())):
         raise ValueError(f"Incomplete ConvRot mapping, unused keys: {list(data)[:5]}")
+    for module in model.modules():
+        if isinstance(module, RotatedLinear):
+            module.kernel = kernel
     return model.eval().requires_grad_(False)

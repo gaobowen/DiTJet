@@ -4,6 +4,10 @@ from pathlib import Path
 MIB = 1024**2
 MODES = ("int8", "fp8", "w6a8", "bf16")
 INT8_KERNELS = ("auto", "torch", "fused", "gemm")
+FASTH3 = "fasth3-omniref-r2v"
+DENOISERS = ("h3", FASTH3, "h3-convrot")
+SAMPLERS = ("auto", "euler", "res20", "pdd8")
+VIDEO_DECODERS = ("h3", "sol-int8")
 
 
 @dataclass(frozen=True)
@@ -11,7 +15,7 @@ class Options:
     width: int = 512
     height: int = 288
     frames: int = 124
-    steps: int = 50
+    steps: int | None = None
     seed: int = 42
     quantization: str = "int8"
     text_quantization: str = "bf16"
@@ -25,8 +29,39 @@ class Options:
     full_verify: bool = False
     int8_cache: Path | None = None
     int8_kernel: str = "auto"
+    denoiser: str = "h3"
+    sampler: str = "auto"
+    weights_dir: Path = Path("models/h3-comparison")
+    video_decoder: str = "h3"
+    fused_rope: bool = False
+    refine_steps: int = 0
+    refine_sigma: float = 0.2
 
     def __post_init__(self):
+        if self.video_decoder not in VIDEO_DECODERS:
+            raise ValueError("Unknown H3 video decoder")
+        if self.refine_steps < 0 or not 0 < self.refine_sigma < 1:
+            raise ValueError("Require refine_steps >= 0 and 0 < refine_sigma < 1")
+        if self.refine_steps and self.denoiser == FASTH3:
+            raise ValueError("FastH3 requires exactly eight PDD passes. Use H3 for refinement.")
+        if self.denoiser not in DENOISERS or self.sampler not in SAMPLERS:
+            raise ValueError("Unknown H3 denoiser or sampler")
+        if self.sampler == "auto":
+            default = {"h3": "euler", FASTH3: "pdd8", "h3-convrot": "res20"}
+            object.__setattr__(self, "sampler", default[self.denoiser])
+        if (self.sampler == "pdd8") != (self.denoiser == FASTH3):
+            raise ValueError("FastH3 OmniRef and its pdd8 sampler must be used together")
+        if self.denoiser != "h3":
+            if self.int8_cache is not None or self.quantization != "int8":
+                raise ValueError("ConvRot is already INT8. Omit int8_cache and use int8.")
+            if self.reference_image_short_edge is None:
+                object.__setattr__(self, "reference_image_short_edge", 512)
+        # As in Diffusers H3, steps counts the terminal zero as a grid node.
+        fixed = {"res20": 21, "pdd8": 9}.get(self.sampler)
+        if self.steps is None:
+            object.__setattr__(self, "steps", fixed or 50)
+        elif fixed and self.steps != fixed:
+            raise ValueError(f"{self.sampler} requires {fixed} grid nodes including zero")
         if self.int8_kernel not in INT8_KERNELS:
             raise ValueError(f"int8_kernel must be one of {INT8_KERNELS}")
         if self.quantization not in MODES:

@@ -6,8 +6,8 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from .checkpoint import MANIFEST, verify
-from .config import Options
+from .checkpoint import EXPORTS, MANIFEST, SOL, verify
+from .config import FASTH3, Options
 
 
 def _prepare_blocks(blocks, mode, device, scratch, component, opts, stats):
@@ -98,7 +98,8 @@ def _condition(pipe, block, state, model, device, opts, stats, scratch, vision):
 
 def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
     from .memory import stream_blocks
-    from .models import ChunkedFF, cache_adaln, cache_prompt
+    from .models import ChunkedFF, FusedRoPEAttention, cache_adaln, cache_prompt
+    from .refine import refine_plan, refine_video
 
     # Release the one-shot refiner before budgeting the repeated denoiser.
     refiner = stats["refiner"] = {}
@@ -106,12 +107,19 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
     for key in ("peak_allocated_mib", "peak_reserved_mib"):
         if key in refiner:
             stats[key] = refiner[key]
+    sigmas, extra = refine_plan(pipe, state, opts, device)
     if opts.adaln_cache:
-        stats["adaln_saved_bytes"] = cache_adaln(model, state.get("row_timestep_plan"), device)
+        stats["adaln_saved_bytes"] = cache_adaln(
+            model, state.get("row_timestep_plan") + extra, device
+        )
     blocks = model.transformer_blocks
-    _prepare_blocks(blocks, opts.quantization, device, scratch, name, opts, stats)
+    if opts.denoiser == "h3":
+        _prepare_blocks(blocks, opts.quantization, device, scratch, name, opts, stats)
     for layer in blocks:
         layer.ff = ChunkedFF(layer.ff)
+        if opts.fused_rope:
+            layer.attn.set_processor(FusedRoPEAttention())
+    stats["attention"] = "dense-fused-rope" if opts.fused_rope else "dense"
     for key, module in model.named_children():
         if key != "transformer_blocks":
             module.to(device)
@@ -119,6 +127,9 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
     try:
         with stream_blocks(blocks, device, opts, stats):
             block(pipe, state)
+            if extra:
+                refine_video(pipe, block, state, opts, sigmas, extra)
+                stats["refinement"] = {"sampler": "euler", "sigmas": sigmas, "audio": "preserved"}
     finally:
         setattr(pipe, name, None)
 
@@ -200,6 +211,20 @@ def _run(pipe, state, workflow, load, opts, report):
                     block(pipe, state)
                 finally:
                     pipe.vae = pipe.audio_vae = None
+            elif name == "decode.video" and opts.video_decoder == "sol-int8":
+                from .sol import SolDecoder
+
+                # Only the final decode changes. The reference encoder stays on H3.
+                pipe.vae = SolDecoder(
+                    Path(opts.weights_dir) / SOL["filename"],
+                    load("vae").config,
+                    opts.int8_kernel,
+                    stats,
+                ).to(device)
+                try:
+                    block(pipe, state)
+                finally:
+                    pipe.vae = None
             elif name == "decode.video":
                 _decode_video(pipe, block, state, load("vae"), device, opts, stats)
             elif name == "decode.audio":
@@ -282,6 +307,14 @@ def generate(
 
     opts = options or Options()
     root, output = Path(model_dir).resolve(), Path(output).resolve()
+    workflow = "ref2va" if references else "fl2va" if image or last_image else "t2va"
+    export = EXPORTS.get(opts.denoiser)
+    if export and workflow != "ref2va":
+        raise ValueError("ConvRot denoisers require at least one reference")
+    if export or opts.video_decoder != "h3":
+        weights_dir = Path(opts.weights_dir).resolve()
+        if output.is_relative_to(weights_dir):
+            raise ValueError("Choose an output outside the denoiser directory")
     if opts.int8_cache and Path(opts.int8_cache).resolve().is_relative_to(root):
         raise ValueError("Choose a cache outside the source model directory")
     if output.suffix.lower() != ".mp4" or output.is_relative_to(root):
@@ -291,24 +324,59 @@ def generate(
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
         raise RuntimeError("H3 requires a CUDA PyTorch build with BF16 support (Ampere or newer)")
     device = torch.device("cuda", torch.cuda.current_device())
-    workflow = "ref2va" if references else "fl2va" if image or last_image else "t2va"
     report = {
         "workflow": workflow,
         "revision": MANIFEST["revision"],
         "device": torch.cuda.get_device_name(),
         "options": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(opts).items()},
         "frames": opts.aligned_frames,
+        "steps": opts.steps - 1 + opts.refine_steps,
+        "weight_format": "INT8 ConvRot" if export else opts.quantization,
         "stages": {},
     }
     stages = report["stages"]
+    if export:
+        report["denoiser_weights"] = export.copy()
+    if opts.video_decoder == "sol-int8":
+        report["video_decoder_weights"] = SOL.copy()
     if opts.scratch:
         Path(opts.scratch).mkdir(parents=True, exist_ok=True)
     with torch.inference_mode():
         state = _state(prompt, opts, image, last_image, references)
         with stage("verify", stages, device) as stats:
-            stats.update(verify(root, workflow, reuse=not opts.full_verify))
+            stats.update(
+                verify(
+                    root,
+                    workflow,
+                    reuse=not opts.full_verify,
+                    denoiser=opts.denoiser,
+                    video_decoder=opts.video_decoder,
+                    weights_dir=opts.weights_dir,
+                )
+            )
         pipe = build_pipeline(root, workflow, device)
-        _run(pipe, state, workflow, lambda name: load_module(root / name), opts, stages)
+        if opts.sampler != "euler":
+            from .sampling import schedule
+
+            pipe.scheduler = schedule(opts.sampler, 12.0)
+            pipe.audio_scheduler = schedule(opts.sampler, 3.0)
+
+        def load(name):
+            if name == "transformer_ref" and export:
+                from .convrot import load_convrot
+
+                return load_convrot(
+                    root,
+                    weights_dir / export["filename"],
+                    state,
+                    report,
+                    omni=opts.denoiser == FASTH3,
+                    kernel=opts.int8_kernel,
+                )
+            return load_module(root / name)
+
+        _run(pipe, state, workflow, load, opts, stages)
+        report["sigmas"] = pipe.scheduler.sigmas.tolist()
         with stage("export", stages, device):
             _export(state, output)
     return report

@@ -12,13 +12,37 @@ def settings(report):
     if report["workflow"] != "t2va" and not inputs:
         raise ValueError("Missing conditioning media hashes")
     options = dict(report["options"])
-    for key in ("full_verify", "int8_cache", "int8_kernel"):
+    for key in ("full_verify", "int8_cache", "int8_kernel", "weights_dir"):
         options.pop(key, None)
     # Older profiles predate the optional reference-image setting.
     options.setdefault("reference_image_short_edge", None)
+    # The original short-clip harness recorded sampling only in the recipe
+    # and used BF16 as a sentinel to bypass re-quantizing ConvRot projections.
+    recipe = report.get("recipe", "ditjet")
+    options.setdefault("denoiser", "h3")
+    options.setdefault("video_decoder", "h3")
+    options.setdefault("refine_steps", 0)
+    options.setdefault("refine_sigma", 0.2)
+    options.pop("fused_rope", None)
+    options.setdefault("sampler", "res20" if recipe == "r2v" else "euler")
+    export = report.get("denoiser_weights")
+    if report.get("assets"):
+        name = {"omniref": "omni", "h3-r2v": "h3"}[recipe]
+        export = dict(
+            zip(("repo", "revision", "filename", "sha256"), report["assets"][name], strict=True)
+        )
+        options.update(
+            denoiser="fasth3-omniref-r2v" if name == "omni" else "h3-convrot",
+            sampler="pdd8" if name == "omni" else "res20",
+            quantization="int8",
+        )
     return {k: report[k] for k in ("revision", "prompt", "hardware", "workflow")} | {
         "options": options,
+        "export": {k: export[k] for k in ("repo", "revision", "filename", "sha256")}
+        if export
+        else None,
         "input_sha256": inputs,
+        "video_decoder_weights": report.get("video_decoder_weights"),
     }
 
 
@@ -26,6 +50,10 @@ def summarize(path, report):
     stages = report["stages"]
     denoise = stages["denoise.denoise"]
     verify = stages["verify"]
+    total = report.get("with_extra_sha256_s", report["elapsed_s"])
+    verify_s = verify["seconds"]
+    if "denoiser" not in verify:
+        verify_s += report.get("extra_weights_sha256_s", 0.0)
     # Older builds streamed the refiner as the first two denoising blocks.
     layers = denoise.get("refiner", {}).get("layers", []) + denoise["layers"]
     with path.with_suffix(".mp4").open("rb") as video:
@@ -35,10 +63,12 @@ def summarize(path, report):
         "mp4_sha256": digest,
         "cache_hits": verify.get("cache_hits", 0),
         "int8_cache": denoise.get("int8_cache"),
-        "int8_calls": denoise.get("int8_calls"),
+        "int8_calls": denoise.get("int8_calls")
+        or report.get("omniref", report.get("h3_r2v", {})).get("int8_calls"),
         "prepare_s": denoise.get("prepare_seconds"),
         "int8_kernel": report["options"].get("int8_kernel", "torch"),
-        "verify_s": verify["seconds"],
+        "attention": denoise.get("attention", "dense"),
+        "verify_s": verify_s,
         "denoise_s": denoise["seconds"],
         "swap_h2d_gib": sum(layer["h2d_bytes"] for layer in layers) / 2**30,
         "swap_h2d_s": sum(layer["h2d_ms"] for layer in layers) / 1000,
@@ -48,8 +78,8 @@ def summarize(path, report):
             (s["peak_reserved_mib"] for s in stages.values() if "peak_reserved_mib" in s),
             default=None,
         ),
-        "excluding_verify_s": report["elapsed_s"] - verify["seconds"],
-        "total_s": report["elapsed_s"],
+        "excluding_verify_s": total - verify_s,
+        "total_s": total,
     }
     # Optional external samples recorded with nvidia-smi --query-gpu=timestamp,
     # index,memory.used,utilization.gpu,power.draw --format=csv,nounits.

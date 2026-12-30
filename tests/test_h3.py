@@ -209,3 +209,34 @@ def test_conditioned_workflows(small, tmp_path, workflow):
     assert torch.isfinite(state.audio).all()
     assert ("transformer_ref" in loaded) == (workflow == "ref2va")
     assert ("transformer" in loaded) == (workflow == "fl2va")
+
+
+@torch.inference_mode()
+def test_same_size_refinement(small, tmp_path):
+    from PIL import Image
+
+    torch.set_num_threads(2)
+    frame = tmp_path / "frame.png"
+    Image.new("RGB", (64, 64), (99, 10, 108)).save(frame)
+
+    def execute(steps):
+        opts = Options(
+            width=64, height=64, steps=4, reference_image_short_edge=64, refine_steps=steps
+        )
+        pipe = build_pipeline(small, "ref2va", torch.device("cpu"))
+        state = _state("xxx", opts, references=[f"image={frame}"])
+        stages = {}
+        _run(pipe, state, "ref2va", lambda k: load_module(small / k), opts, stages)
+        return state, stages["denoise.denoise"]
+
+    base, _ = execute(0)
+    refined, stats = execute(2)
+    assert stats["refinement"]["sigmas"] == [0.2, 0.1, 0.0]
+    assert torch.equal(base.audio_latents, refined.audio_latents)
+    assert not torch.equal(base.latents, refined.latents)
+    assert torch.isfinite(refined.latents).all()
+    assert torch.equal(execute(2)[0].latents, refined.latents)
+    with pytest.raises(ValueError, match="FastH3"):
+        Options(denoiser="fasth3-omniref-r2v", refine_steps=1)
+    with pytest.raises(ValueError, match="sigma"):
+        Options(refine_steps=3, refine_sigma=1.1)

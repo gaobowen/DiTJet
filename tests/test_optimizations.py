@@ -138,3 +138,20 @@ def test_cached_prompt_and_adaln_match_uncached():
     cache_prompt(other, prompt, torch.device("cpu"), Options(), {})
     with pytest.raises(RuntimeError, match="Prompt changed"):
         other(**{**inputs, "encoder_hidden_states": prompt.clone()})
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dim,width,heads", [(128, 96, 56), (16, 12, 2)])
+def test_exact_rope(dim, width, heads):
+    from diffusers.models.transformers.transformer_minimax_h3 import _apply_rotary_emb
+
+    from ditjet.kernels import rope_pair
+
+    torch.manual_seed(5)
+    q, k = torch.randn(2, 1, 123, heads, dim, dtype=torch.bfloat16, device="cuda")
+    a = torch.randn(123, width, device="cuda")
+    cos, sin = a.cos(), a.sin()
+    actual = rope_pair(q, k, cos, sin)
+    for ref, result in zip((q, k), actual):
+        assert torch.equal(result, _apply_rotary_emb(ref, cos, sin))

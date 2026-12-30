@@ -191,3 +191,137 @@ def test_failed_rescan_invalidates_matching_receipts(checkpoint, monkeypatch):
         verify(checkpoint, "all")
     with pytest.raises(ValueError, match="SHA-256"):
         verify(checkpoint, "all", reuse=True)
+
+
+def test_convrot_receipt_is_scoped_and_omits_unused_shards(checkpoint, tmp_path, monkeypatch):
+    from ditjet.checkpoint import EXPORTS
+    from ditjet.config import FASTH3
+
+    root = tmp_path / "export"
+    info = EXPORTS[FASTH3]
+    path = root / info["filename"]
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"data")
+    monkeypatch.setitem(info, "size", 4)
+    monkeypatch.setitem(info, "sha256", hashlib.sha256(b"data").hexdigest())
+    (checkpoint / "transformer_ref/weights.safetensors").unlink()
+
+    def check(reuse=True):
+        return verify(checkpoint, "ref2va", denoiser=FASTH3, weights_dir=root, reuse=reuse)
+
+    first = check()
+    assert first["denoiser"]["hashed_bytes"] == 4
+    assert check()["denoiser"]["cache_hits"] == 1
+    assert check(False)["denoiser"]["hashed_files"] == 1
+    monkeypatch.setitem(info, "revision", "different")
+    assert check()["denoiser"]["cache_hits"] == 0
+    assert check()["cache_hits"] == 2
+    monkeypatch.setenv("XDG_CACHE_HOME", str(checkpoint))
+    assert check()["cache_hits"] == 0
+    monkeypatch.setenv("XDG_CACHE_HOME", str(root))
+    assert check()["cache_hits"] == 0
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    path.write_bytes(b"junk")
+    with pytest.raises(ValueError, match="SHA-256"):
+        check()
+    path.unlink()
+    path.symlink_to(checkpoint / "text_encoder/weights.safetensors")
+    with pytest.raises(ValueError, match="linked"):
+        check()
+
+
+def test_export_download_and_verify_cli(checkpoint, tmp_path, monkeypatch, capsys):
+    import huggingface_hub
+
+    from ditjet.checkpoint import EXPORTS
+    from ditjet.config import FASTH3
+
+    weights = tmp_path / "exports"
+    entry = EXPORTS[FASTH3]
+    monkeypatch.setitem(entry, "size", 4)
+    monkeypatch.setitem(entry, "sha256", hashlib.sha256(b"test").hexdigest())
+    args = ["--denoiser", FASTH3, "--model-dir", str(checkpoint), "--weights-dir", str(weights)]
+    assert main(["download", *args, "--dry-run"]) == 0
+    assert entry["revision"] in capsys.readouterr().out
+    assert not weights.exists()
+    calls = []
+
+    def fetch(repo_id, revision, filename, local_dir):
+        calls.append((repo_id, revision, filename))
+        target = local_dir / filename
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"test")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fetch)
+    assert main(["download", *args]) == 0
+    assert calls == [(entry["repo"], entry["revision"], entry["filename"])]
+    assert main(["verify", *args]) == 0
+    assert main(["verify", *args, "--workflow", "t2va"]) == 1
+    assert main(["verify", "--workflow", "all", "--model-dir", str(checkpoint)]) == 0
+
+
+def test_separate_sol_receipt(checkpoint, tmp_path, monkeypatch):
+    from ditjet.checkpoint import EXPORTS, SOL
+
+    # Same repo revision. Checking one export must retain the other receipt.
+    weights = tmp_path / "export"
+    for data, item in zip((b"video", b"dit"), (SOL, EXPORTS["h3-convrot"])):
+        p = weights / item["filename"]
+        p.parent.mkdir(parents=True)
+        p.write_bytes(data)
+        monkeypatch.setitem(item, "size", len(data))
+        monkeypatch.setitem(item, "sha256", hashlib.sha256(data).hexdigest())
+
+    def check():
+        return verify(
+            checkpoint,
+            "ref2va",
+            denoiser="h3-convrot",
+            video_decoder="sol-int8",
+            weights_dir=weights,
+            reuse=True,
+        )
+
+    assert check()["video_decoder"]["hashed_files"] == 1
+    second = check()
+    assert second["video_decoder"]["cache_hits"] == second["denoiser"]["cache_hits"] == 1
+    (weights / SOL["filename"]).write_bytes(b"VIDEO")
+    with pytest.raises(ValueError, match="SHA-256"):
+        check()
+
+
+def test_sol_dry_run_and_profile_guard(checkpoint, tmp_path, capsys):
+    from ditjet.checkpoint import SOL
+    from ditjet.config import FASTH3
+
+    weights = tmp_path / "sol"
+    args = [
+        "--model-dir",
+        str(checkpoint),
+        "--weights-dir",
+        str(weights),
+        "--video-decoder",
+        "sol-int8",
+        "--denoiser",
+        FASTH3,
+    ]
+    assert main(["download", *args, "--dry-run"]) == 0
+    assert SOL["repo"] + "@" + SOL["revision"] in capsys.readouterr().out
+    assert not weights.exists()
+    assert (
+        main(
+            [
+                "generate",
+                *args,
+                "--prompt",
+                "x",
+                "--output",
+                str(tmp_path / "out.mp4"),
+                "--profile",
+                str(weights / "unsafe.json"),
+            ]
+        )
+        == 1
+    )
+    assert "profile" in capsys.readouterr().err
+    assert not weights.exists()

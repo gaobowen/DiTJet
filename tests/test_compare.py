@@ -60,3 +60,55 @@ def test_compare_checks_inputs_counts_refiner_and_decouples_verification(tmp_pat
         path.write_text(json.dumps(report))
     with pytest.raises(ValueError, match="settings differ"):
         compare(paths)
+
+
+def test_compare_convrot_receipts_count_extra_verification_once(tmp_path):
+    paths = [tmp_path / "old.json", tmp_path / "new.json"]
+    old = {
+        "revision": "h3",
+        "workflow": "ref2va",
+        "recipe": "omniref",
+        "hardware": {"uuid": "4"},
+        "input_sha256": [{"kind": "image", "sha256": "abc"}],
+        "prompt": "fox",
+        "assets": {"omni": ["hub", "rev", "data", "def"]},
+        "options": {"quantization": "bf16", "steps": 9},
+        "stages": {
+            "verify": {"seconds": 1, "peak_allocated_mib": 0},
+            "denoise.denoise": {
+                "seconds": 8,
+                "layers": [],
+                "peak_allocated_mib": 20,
+                "plan": {"swapped": 0},
+            },
+        },
+        "elapsed_s": 10,
+        "extra_weights_sha256_s": 50,
+        "with_extra_sha256_s": 60,
+    }
+    for p in paths:
+        p.with_suffix(".mp4").write_bytes(b"same")
+    paths[0].write_text(json.dumps(old))
+    new = old.copy()
+    del new["assets"]
+    new.update(
+        denoiser_weights={
+            "repo": "hub",
+            "revision": "rev",
+            "filename": "data",
+            "sha256": "def",
+            "size": 10,
+        },
+        extra_weights_sha256_s=0.5,
+        with_extra_sha256_s=10.5,
+    )
+    new["stages"]["verify"].update(seconds=1.5, denoiser={"cache_hits": 1})
+    new["options"].update(denoiser="fasth3-omniref-r2v", sampler="pdd8", quantization="int8")
+    paths[1].write_text(json.dumps(new))
+    a, b = compare(paths)["runs"]
+    assert a["total_s"] == 60 and b["total_s"] == 10.5
+    assert a["excluding_verify_s"] == b["excluding_verify_s"] == 9
+    new["denoiser_weights"]["sha256"] = "differs"
+    paths[1].write_text(json.dumps(new))
+    with pytest.raises(ValueError, match="settings differ"):
+        compare(paths)
