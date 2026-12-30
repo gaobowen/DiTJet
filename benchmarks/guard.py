@@ -1,0 +1,133 @@
+"""Measure decoded video drift from H3 without cross-step reuse, including contact regions."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import torch
+
+# Fixed from the existing 512 x 288 baseline clips. Frame spans are one-based
+# inclusive. Boxes are half-open XYXY in pixels. Never passed to generation.
+FOCUS = {
+    "person": ("hand_and_mug", (152, 74, 306, 286), (10, 115)),
+    "market": ("rider_and_walkers", (172, 94, 340, 226), (1, 101)),
+    "pair": ("shoulder_and_rider", (250, 70, 374, 188), (37, 108)),
+}
+
+
+def region(video, case):
+    _, (x0, y0, x1, y1), (start, end) = FOCUS[case]
+    return video[start - 1 : end, :, y0:y1, x0:x1]
+
+
+def measurements(video, reference, ssim):
+    """Per-frame RGB similarity and error in signed consecutive frame differences."""
+    if video.shape != reference.shape or len(video) < 2:
+        raise ValueError("Expected matching video crops with at least two frames")
+    scores = torch.cat(
+        [
+            ssim(a, b, data_range=1.0).reshape(-1)
+            for a, b in zip(video.split(4), reference.split(4), strict=True)
+        ]
+    )
+    residual = (video - reference) * 255
+    motion_error = residual.diff(dim=0).abs().mean((1, 2, 3))
+    return {
+        "ssim": scores.mean().item(),
+        "ssim_p05": torch.quantile(scores, 0.05).item(),
+        "mae_8bit": residual.abs().mean().item(),
+        "temporal_mae_8bit": motion_error.mean().item(),
+        "temporal_p95_8bit": torch.quantile(motion_error, 0.95).item(),
+        "ssim_per_frame": scores.tolist(),
+        "temporal_error_per_pair": motion_error.tolist(),
+    }
+
+
+def check_inputs(profiles, case, uuid):
+    from reference_cases import check_profile
+
+    common = None
+    for i, p in enumerate(profiles):
+        check_profile(case, p)
+        opts = dict(p["options"])
+        guard = opts.pop("motion_guard", False)
+        threshold = opts.pop("feature_threshold", 0)
+        if guard != (i == 2) or (threshold > 0) != (i > 0):
+            raise ValueError("Expected full, fixed reuse and guarded reuse in order")
+        if i == 2 and threshold != profiles[1]["options"]["feature_threshold"]:
+            raise ValueError("Reuse thresholds differ")
+        if (opts["width"], opts["height"], opts["sampler"], opts["denoiser"]) != (
+            512,
+            288,
+            "res20",
+            "h3",
+        ):
+            raise ValueError("Expected the H3 RES 20 benchmark geometry")
+        if p["hardware"]["uuid"] != uuid:
+            raise ValueError("Unexpected GPU")
+        kv = p["stages"]["denoise.denoise"].get("reference_kv", {})
+        fingerprint = (p["revision"], p["hardware"], opts, kv.get("blocks"))
+        if common is not None and fingerprint != common:
+            raise ValueError("Unmatched model, hardware, KV depth or generation settings")
+        common = fingerprint
+
+
+@torch.inference_mode()
+def evaluate(videos, case):
+    from motion import decode
+    from pyiqa.archs.ssim_arch import ssim
+
+    if torch.cuda.device_count() != 1:
+        raise RuntimeError("Expose just the generation GPU")
+    uuid = str(torch.cuda.get_device_properties(0).uuid)
+    check_inputs([json.loads(p.with_suffix(".json").read_text()) for p in videos], case, uuid)
+
+    def load(path):
+        rgb = decode(path)
+        if rgb.shape != (124, 3, 288, 512):
+            raise ValueError("Unexpected clip dimensions or frame count")
+        return rgb.to("cuda", dtype=torch.float32).div_(255)
+
+    files = []
+    for path in videos:
+        with path.open("rb") as stream:
+            files.append(
+                {"file": path.name, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
+            )
+    label, box, span = FOCUS[case]
+    ref = load(videos[0])
+    runs = []
+    for path, info in zip(videos[1:], files[1:], strict=True):
+        clip = load(path)
+        runs.append(
+            {
+                **info,
+                "whole": measurements(clip, ref, ssim),
+                "focus": measurements(region(clip, case), region(ref, case), ssim),
+            }
+        )
+    return {
+        "reference": files[0],
+        "gpu_uuid": uuid,
+        "case": case,
+        "region": label,
+        "xyxy": box,
+        "frames": span,
+        "runs": runs,
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=FOCUS, required=True)
+    parser.add_argument("full", type=Path)
+    parser.add_argument("fixed", type=Path)
+    parser.add_argument("guarded", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if args.output.exists():
+        parser.error("Use a new output file")
+    data = evaluate([args.full, args.fixed, args.guarded], args.case)
+    with args.output.open("x") as out:
+        json.dump(data, out, indent=2, allow_nan=False)

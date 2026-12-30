@@ -377,3 +377,176 @@ similarity rose by 0.0017 on 97 common frames and the market score fell
 by 0.0059. The right flower-stall crop fell by 0.0146 in the market clip
 and 0.0097 in the paired clip. Warp MAE increased slightly in all three
 cases. There is no clear evidence of better physics from this sample.
+
+## Motion-aware feature reuse
+
+Use `b50695b` for the fixed-threshold baseline. Run the same mixed INT4
+configuration as in [the fused comparison](#cross-step-reuse-and-fused-blocks).
+Use the old checkout's own `src` and `benchmarks/r2v.py` for the baseline
+and the additional no-reuse video. Keep the model directory, precision,
+reference KV, prompt, seed, hardware, fusion switches and caches identical.
+The current build also supports all three modes.
+
+```bash
+case_name=person
+prefix="outputs/guard-$case_name-7g"
+budget=(--vram-mib 6528 --allocator-mib 6528)
+common=(--recipe r2v --case "$case_name" --quantization mixed-int4
+        --int4-edge-blocks 4 --joint-kv --text-quantization int4
+        --refmod-cache .ditjet/refmod --qkv-chunk 4096
+        --ref-kv-blocks 8 --ref-kv-interval 2 --fast-ffn --fast-attention)
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" --feature-threshold 0.12 \
+  --output "$prefix-before.mp4"
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" --feature-threshold 0.12 \
+  --motion-guard --output "$prefix-after.mp4"
+python benchmarks/compare.py --motion-guard "$prefix-before.json" "$prefix-after.json"
+python benchmarks/quality.py --case "$case_name" "$prefix-before.mp4" "$prefix-after.mp4" \
+  --output "$prefix-quality.json"
+python benchmarks/motion.py "$prefix-before.mp4" "$prefix-after.mp4" \
+  --output "$prefix-flow.json"
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" --output "$prefix-full.mp4"
+python benchmarks/guard.py --case "$case_name" "$prefix-full.mp4" "$prefix-before.mp4" \
+  "$prefix-after.mp4" --output "$prefix-guard.json"
+```
+
+Repeat with `market` and `pair`. For the 40 GB uncapped A100 change
+`budget` to `(--vram-mib 40960)` and use a fresh prefix. The last two
+commands measure drift from a generation without cross-step feature reuse.
+They can be shared across budgets only when both versions match their
+counterparts byte for byte. Reference KV reuse stays enabled everywhere.
+Review and score the four events per case with `benchmarks/events.py`.
+
+### What the protection measures
+
+Only generated video rows enter the motion estimator. It uses the previous
+full RES pass's clean latent estimate in time, height and width order. First
+differences measure temporal activity. Second differences and differences
+between neighbouring patches indicate abrupt change and moving edges. The
+local terms subtract a per-frame-pair spatial median and divide by mean
+absolute latent magnitude. The most active 1% of patch rows (1 to 64 rows)
+are checked for localized feature drift at each group boundary. These
+signals are proxies for contact, occlusion and complex motion. They cannot
+identify a hand or confirm that an object passes behind another one.
+
+Risk combines normalized mean motion, local peaks and boundary changes with
+weights 0.30, 0.45 and 0.25. With one-based pass number `s`, the group limit
+is `feature_threshold * depth_scale * (1 - 0.05 * abs(s - 10)) / (1 + 0.5 * risk)`.
+The depth scales are 1.00, 0.90 and 0.70. Each group checks the previous
+global video/audio condition at its own input and separately tests the
+mean of the highest eighth of active-row relative changes, sampling every
+64th channel. Both checks can veto reuse. An upstream hit can make
+later inputs appear artificially stable. Until a group runs in full,
+the gate retains 80% of the maximum previous change in this chain as
+a lower bound on drift. The reference noise and refinement
+exclusions still apply. These coefficients are heuristics.
+
+### Additional local fidelity checks
+
+The regions are fixed from earlier baseline clips before running the new
+policy. They are only used for scoring. The time ranges are one-based,
+inclusive. Box coordinates are half-open and measured from the upper left.
+
+| Case | Region | XYXY | Frames |
+| --- | --- | --- | --- |
+| person | Hand and mug | 152,74,306,286 | 10–115 |
+| market | Rider and walkers | 172,94,340,226 | 1–101 |
+| pair | Shoulder and rider | 250,70,374,188 | 37–108 |
+
+SSIM measures agreement with the no-reuse video. Temporal MAE compares
+signed frame-to-frame RGB differences to the same video in 8-bit units.
+Both are sensitive to timing changes. These boxes include background and
+can miss a subject that moves outside them. Visual event completion and
+reference appearance are assessed separately.
+
+### Comparing fixed and motion-aware reuse on A100
+
+Each row is one matched pair in the order fixed → guarded. All runs
+used physical GPU 4 on one A100 PCIe 40 GB with warm caches. The
+7 GiB target used a 6,528 MiB allocator limit and the same placement
+budget. Peak denotes 500 ms device samples. Sub-sample peaks can be
+higher. Open uses a 40,960 MiB placement budget with no allocator cap.
+
+| Case | Budget | Total seconds | Change | Denoise seconds | Peak MiB | Denoise swap GiB | Layer calls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | 7 GiB | 59.91 → 63.73 | +6.4% | 43.18 → 46.94 | 6925 → 6843 | 150.94 → 179.53 | 810 → 898 |
+| person | Open | 62.53 → 66.78 | +6.8% | 44.05 → 47.53 | 16667 → 16819 | 0.00 → 0.00 | 810 → 898 |
+| market | 7 GiB | 62.00 → 59.89 | -3.4% | 43.39 → 43.25 | 6821 → 6837 | 150.94 → 159.41 | 810 → 822 |
+| market | Open | 62.09 → 63.86 | +2.9% | 43.62 → 44.48 | 16671 → 16823 | 0.00 → 0.00 | 810 → 822 |
+| pair | 7 GiB | 64.84 → 68.80 | +6.1% | 47.72 → 51.03 | 7023 → 7051 | 156.23 → 169.47 | 810 → 860 |
+| pair | Open | 68.13 → 70.47 | +3.4% | 48.71 → 51.44 | 17003 → 17171 | 0.00 → 0.00 | 810 → 860 |
+
+The fixed gate reused all 38 layers on passes 6, 8, 10, 12 and 14.
+The table lists guarded hits by layer group and the number of misses
+ascribed to each check. Tie order is global, local, then upstream.
+
+| Case | Layers 9–20 | 21–34 | 35–46 | Global vetoes | Local vetoes | Upstream vetoes | No-reuse seconds (7 GiB) |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| person | 8 10 12 | 8 10 12 | 10 12 | 4 | 2 | 1 | 69.45 |
+| market | 6 8 10 12 14 | 6 8 10 12 14 | 8 10 12 14 | 0 | 0 | 1 | 68.79 |
+| pair | 8 10 12 14 | 8 10 12 14 | 10 12 14 | 2 | 1 | 1 | 73.86 |
+
+Each version's MP4 hashes matched between budgets. All three additional
+no-reuse videos were generated under the 7 GiB budget and compared
+against both versions in that budget. Scores apply to the identical
+uncapped outputs too.
+
+| Case | Whole SSIM | Region SSIM | Region SSIM P05 | Temporal MAE | Temporal error P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| person | 0.9529 → 0.9671 | 0.8963 → 0.9424 | 0.7707 → 0.9293 | 4.1050 → 2.3261 | 12.9133 → 4.0811 |
+| market | 0.9404 → 0.9426 | 0.9325 → 0.9336 | 0.9228 → 0.9264 | 2.2824 → 2.2902 | 5.7453 → 5.7954 |
+| pair | 0.9351 → 0.9404 | 0.9233 → 0.9317 | 0.9019 → 0.9165 | 2.8771 → 2.7921 | 4.7554 → 4.5608 |
+
+DINOv2 scores use center crops and, where applicable, detected face
+crops on common frames only. RAFT warp MAE measures errors between
+neighbouring frames in the same clip. It is independent of the separate
+no-reuse comparison above.
+
+| Case | MUSIQ | Person | Market | Shared face | Visible events / 4 | Warp MAE | Residual px/frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | 74.17 → 74.16 | 0.7621 → 0.7623 | — | 0.4924 → 0.4949 (124) | 3 → 3 | 0.701 → 0.716 | 0.133 → 0.139 |
+| market | 69.31 → 69.16 | — | 0.9362 → 0.9345 | — | 3 → 3 | 1.236 → 1.217 | 0.015 → 0.015 |
+| pair | 69.13 → 69.51 | 0.1174 → 0.1135 | 0.7948 → 0.7929 | 0.4100 → 0.4056 (97) | 4 → 4 | 1.484 → 1.479 | 0.328 → 0.328 |
+
+Event spans are one-based and inclusive. A dash means the action was
+absent or could not be confirmed from the rendered frames.
+
+| Case | Event | Fixed | Guarded |
+| --- | --- | ---: | ---: |
+| person | grasp | — | — |
+| person | lift | 13–29 | 12–28 |
+| person | sip | 33–78 | 33–78 |
+| person | return | 96–115 | 96–114 |
+| market | pedal | 5–43 | 4–43 |
+| market | depth | 1–98 | 1–101 |
+| market | walk | 1–46 | 1–46 |
+| market | occlusion | — | — |
+| pair | approach | 1–38 | 1–38 |
+| pair | turn | 33–62 | 33–60 |
+| pair | return | 70–94 | 68–92 |
+| pair | occlusion | 38–106 | 36–104 |
+
+Compared to fixed reuse, mean latency increased by 3.0% under the 7 GiB
+budget and 4.3% uncapped. Under the budget, guarded runs took 9.3% less
+time than disabling reuse. In the market budget run, 1.61 of the observed
+2.11 seconds saved came from video decoding. Avoid interpreting the
+single-run change as a consistent speedup. Region temporal error fell
+43.3% for the hand and 3.0% for the shoulder, and rose 0.3% in the market.
+The paired case lost 0.0044 on common face frames and 0.0020 against
+the market reference. Both policies achieved 10 of 12 visible events.
+
+These are single-seed observations. During development, an earlier gate
+rejected all 15 group decisions for the person and reused all three
+groups on only one pass for the market. We adjusted the risk penalty
+and depth scales and added the upstream floor after inspecting those
+two traces. They are excluded from the tables. The final configuration
+was fixed for all six guarded runs. The person and market examples are
+therefore also calibration cases.
+
+In frames 121–124 of the person clip, the hand leaves the mug handle
+with protection and with reuse disabled. The fixed gate keeps the hand
+on the handle. This observation falls outside the prespecified local
+window and earns no extra checklist point. Both versions begin with the
+hand on the handle. The market clips show no clear rider and walker
+overlap followed by separation. The double-reference clips show a blue
+rider reappearing over the shoulder. One visible event cannot establish
+the full trajectory through an occlusion.

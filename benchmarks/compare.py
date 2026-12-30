@@ -7,11 +7,17 @@ import json
 from pathlib import Path
 
 
-def settings(report, *, p0=False, mixed=False, features=False):
+def settings(report, *, p0=False, mixed=False, features=False, guard=False):
     inputs = report.get("input_sha256", [])
     if report["workflow"] != "t2va" and not inputs:
         raise ValueError("Missing conditioning media hashes")
     options = dict(report["options"])
+    if guard and (p0 or mixed or features):
+        raise ValueError("Compare motion protection independently of other optimizations")
+    if guard or features:
+        options.pop("motion_guard", None)
+    else:
+        options.setdefault("motion_guard", False)
     for key in ("full_verify", "int8_cache", "int8_kernel", "weights_dir"):
         options.pop(key, None)
     # Older profiles predate the optional reference-image setting.
@@ -47,6 +53,11 @@ def settings(report, *, p0=False, mixed=False, features=False):
         for key in ("qkv_chunk", "ref_kv_blocks", "ref_kv_interval", "text_quantization"):
             options.pop(key, None)
     options.pop("fused_rope", None)
+    if guard:
+        if not options.get("feature_threshold"):
+            raise ValueError("Motion comparison requires enabled feature reuse")
+        for key in ("int8_kernel", "fused_rope"):
+            options[key] = report["options"].get(key)
     options.setdefault("sampler", "res20" if recipe == "r2v" else "euler")
     export = report.get("denoiser_weights")
     if report.get("assets"):
@@ -94,6 +105,7 @@ def summarize(path, report):
         "joint_kv": opts.get("joint_kv", False),
         "plan": denoise["plan"],
         "features": denoise.get("features"),
+        "motion_guard": opts.get("motion_guard", False),
         "fast_ffn": denoise.get("fast_ffn"),
         "fast_attention": denoise.get("fast_attention"),
         "block_calls": sum(s.get("calls", 0) for s in denoise["layers"]),
@@ -141,10 +153,11 @@ def summarize(path, report):
     return result
 
 
-def compare(paths, *, p0=False, mixed=False, features=False):
+def compare(paths, *, p0=False, mixed=False, features=False, guard=False):
     reports = [json.loads(p.read_text()) for p in paths]
-    common = settings(reports[0], p0=p0, mixed=mixed, features=features)
-    if any(settings(r, p0=p0, mixed=mixed, features=features) != common for r in reports[1:]):
+    flags = {"p0": p0, "mixed": mixed, "features": features, "guard": guard}
+    common = settings(reports[0], **flags)
+    if any(settings(r, **flags) != common for r in reports[1:]):
         raise ValueError("Model, hardware, prompt or inference settings differ")
     runs = [summarize(p, r) for p, r in zip(paths, reports)]
     for run in runs[1:]:
@@ -190,6 +203,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Allow differences in feature reuse, fused FFN and fused attention",
     )
+    parser.add_argument(
+        "--motion-guard",
+        action="store_true",
+        help="Compare motion protection at fixed reuse threshold and kernel settings",
+    )
     args = parser.parse_args()
     print(
         json.dumps(
@@ -198,6 +216,7 @@ if __name__ == "__main__":
                 p0=args.p0,
                 mixed=args.mixed,
                 features=args.features,
+                guard=args.motion_guard,
             ),
             indent=2,
         )

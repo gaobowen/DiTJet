@@ -48,6 +48,7 @@ def run(args):
         int4_edge_blocks=args.int4_edge_blocks,
         joint_kv=args.joint_kv,
         feature_threshold=args.feature_threshold,
+        motion_guard=args.motion_guard,
         fast_ffn=args.fast_ffn,
         fast_attention=args.fast_attention,
         int8_kernel=args.int8_kernel,
@@ -106,9 +107,12 @@ def run(args):
     assert len(report["sigmas"]) + opts.refine_steps == count + 1
     denoise = stages["denoise.denoise"]
     reuse = denoise.get("features")
+    spans = reuse.get("groups", [reuse]) if reuse else []
     for layer in denoise["layers"]:
-        inside = reuse and reuse["first"] <= layer["layer"] < reuse["stop"]
-        assert layer["calls"] == count - (reuse["hits"] if inside else 0)
+        skipped = sum(s["hits"] for s in spans if s["first"] <= layer["layer"] < s["stop"])
+        assert layer["calls"] == count - skipped
+    if opts.motion_guard:
+        assert reuse["skipped_calls"] == sum(count - s["calls"] for s in denoise["layers"])
     with profile.open("x") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
     print(recipe, report["elapsed_s"], report["media"])
@@ -128,6 +132,9 @@ def parse_args(argv=None):
         type=float,
         default=0.0,
         help="RES 20 middle residual reuse threshold, 0 disables",
+    )
+    parser.add_argument(
+        "--motion-guard", action="store_true", help="Gate reuse per layer group using video motion"
     )
     parser.add_argument(
         "--fast-ffn", action="store_true", help="Fuse H3 SwiGLU and write FFN chunks directly"

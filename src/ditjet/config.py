@@ -47,6 +47,7 @@ class Options:
     feature_threshold: float = 0.0
     fast_ffn: bool = False
     fast_attention: bool = False
+    motion_guard: bool = False
 
     def __post_init__(self):
         if self.video_decoder not in VIDEO_DECODERS:
@@ -77,6 +78,8 @@ class Options:
             raise ValueError("feature_threshold must be between 0 and 1")
         if self.feature_threshold and (self.denoiser != "h3" or self.sampler != "res20"):
             raise ValueError("Feature reuse requires original H3 RES 20")
+        if self.motion_guard and not self.feature_threshold:
+            raise ValueError("Motion guard requires a positive feature_threshold")
         if (self.fast_ffn or self.fast_attention) and self.denoiser != "h3":
             raise ValueError("Fused FFN and Q/K normalization require original H3")
         if self.int8_kernel not in INT8_KERNELS:

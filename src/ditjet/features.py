@@ -1,5 +1,6 @@
 """Request-local, gated residual reuse for the middle of the H3 RES 20 stack."""
 
+import itertools
 from contextlib import contextmanager
 
 import torch
@@ -39,7 +40,7 @@ def _eligible_steps(state, schedule):
 class ResidualRange(nn.Module):
     """Run a contiguous span or add its previous residual to the current input."""
 
-    def __init__(self, layers, delta, probes, eligible, threshold, stats):
+    def __init__(self, layers, delta, probes, eligible, threshold, stats, *, guard=None, depth=0):
         super().__init__()
         self.layers = layers
         self.delta = delta
@@ -49,6 +50,11 @@ class ResidualRange(nn.Module):
         self.stats = stats
         self.step = 0
         self.previous = None
+        self.guard = guard
+        self.depth = depth
+        self.video = None
+        if guard is not None:
+            stats["decisions"] = {}
         stats.update(hits=0, refreshes=0, hit_steps=[], relative_l1={}, bytes=delta.nbytes)
 
     def forward(self, x, *args, **kwargs):
@@ -73,12 +79,26 @@ class ResidualRange(nn.Module):
                 if not 0 <= distance < float("inf"):
                     raise RuntimeError("Non-finite feature drift")
                 self.stats["relative_l1"][str(step + 1)] = distance
-                if distance <= self.threshold:
+                hit = distance <= self.threshold
+                if self.guard is not None:
+                    hit = self.guard.decide(
+                        self.depth,
+                        step + 1,
+                        self.threshold,
+                        distance,
+                        self.guard.sample(x),
+                        self.video,
+                        self.stats,
+                    )
+                    self.video = None
+                if hit:
                     self.stats["hits"] += 1
                     self.stats["hit_steps"].append(step + 1)
                     return x + self.delta
             if save:
                 self.previous = probe
+                if self.guard is not None:
+                    self.video = self.guard.sample(x)
                 self.delta.copy_(x)
         for layer in self.layers:
             x = layer(x, *args, **kwargs)
@@ -88,7 +108,33 @@ class ResidualRange(nn.Module):
         return x
 
 
-def prepare_reuse(model, state, opts, stats):
+class GuardedRanges(nn.Module):
+    """A downstream gate always measures the actual upstream output, even on a hit."""
+
+    def __init__(self, ranges, info):
+        super().__init__()
+        self.ranges = nn.ModuleList(ranges)
+        self.info = info
+        info.update(hits=0, hit_steps=[], partial_steps=[], skipped_calls=0)
+
+    def forward(self, x, *args, **kwargs):
+        skipped = 0
+        for group in self.ranges:
+            hits = group.stats["hits"]
+            x = group(x, *args, **kwargs)
+            if group.stats["hits"] != hits:
+                skipped += len(group.layers)
+        if skipped:
+            self.info["skipped_calls"] += skipped
+            if skipped == self.info["stop"] - self.info["first"]:
+                self.info["hits"] += 1
+                self.info["hit_steps"].append(self.ranges[0].step)
+            else:
+                self.info["partial_steps"].append(self.ranges[0].step)
+        return x
+
+
+def prepare_reuse(model, state, opts, stats, *, scheduler=None):
     """Allocate the persistent delta before the joint weight/KV budget is read."""
     if not opts.feature_threshold:
         return None
@@ -104,17 +150,51 @@ def prepare_reuse(model, state, opts, stats):
     prompt = state.get("prompt_embeds")
     rows = state.get("token_tags").numel()
     width = layers[0].norm1.weight.numel()
-    delta = prompt.new_empty((1, rows, width))
-    info = stats["features"] = {"first": lo, "stop": hi, "threshold": opts.feature_threshold}
-    module = ResidualRange(
-        layers[lo:hi],
-        delta,
-        _probes(state),
-        _eligible_steps(state, schedule),
-        opts.feature_threshold,
-        info,
+    probes = _probes(state)
+    eligible = _eligible_steps(state, schedule)
+    info = stats["features"] = {
+        "first": lo,
+        "stop": hi,
+        "threshold": opts.feature_threshold,
+        "input_bytes": rows * width * prompt.element_size(),
+    }
+
+    def make(start, end, report, **kwargs):
+        return ResidualRange(
+            layers[start:end],
+            prompt.new_empty((1, rows, width)),
+            probes,
+            eligible,
+            opts.feature_threshold,
+            report,
+            **kwargs,
+        )
+
+    if not opts.motion_guard:
+        return (lo, hi), make(lo, hi, info)
+
+    from .motion import MotionGuard
+
+    _, ph, pw = model.config.patch_size
+    grid = (
+        state.get("num_latent_frames"),
+        state.get("latent_height") // ph,
+        state.get("latent_width") // pw,
     )
-    return (lo, hi), module
+    video = state.get("video_indices")[state.get("num_condition_video_rows", 0) :]
+    guard = MotionGuard(scheduler, grid, video, info)
+    # H3 normally has 38 eligible layers. Keep both edge groups symmetric.
+    # A deep reference KV prefix can leave fewer than three layers.
+    third = (hi - lo) // 3
+    bounds = (lo, lo + third, hi - third, hi) if third else (lo, hi)
+    info["groups"] = []
+    ranges = []
+    for depth, (start, end) in enumerate(itertools.pairwise(bounds)):
+        report = {"first": start, "stop": end}
+        ranges.append(make(start, end, report, guard=guard, depth=depth))
+        info["groups"].append(report)
+    info["bytes"] = sum(group.delta.nbytes for group in ranges)
+    return bounds, GuardedRanges(ranges, info)
 
 
 @contextmanager
@@ -124,7 +204,8 @@ def reuse_blocks(model, reuse):
     if reuse is None:
         yield
         return
-    (lo, hi), module = reuse
+    bounds, module = reuse
+    lo, hi = bounds[0], bounds[-1]
     original = model.transformer_blocks
     model.transformer_blocks = nn.ModuleList([*original[:lo], module, *original[hi:]])
     try:

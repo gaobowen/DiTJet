@@ -291,6 +291,33 @@ fast_attention=True)` in Python. Inspect `features.hit_steps`,
 The recorded block interval `[first, stop)` is zero-based. See the
 [paired benchmark and scoring guide](benchmarks/references/README.md#cross-step-reuse-and-fused-blocks).
 
+### Motion protection for RES 20
+
+Add `--motion-guard` to a run with a positive `--feature-threshold`. In
+Python use `Options(sampler="res20", feature_threshold=0.12, motion_guard=True)`.
+The switches for FFN and attention fusion remain independent.
+
+With up to eight reference KV blocks this divides blocks 9–46 into three
+groups (9–20, 21–34 and 35–46). Each group measures its own input drift
+and may rerun even if the preceding group reused its residual. The guard
+reduces the threshold according to depth, sampling phase and motion in
+the previous full pass's clean video estimate. It separately checks local
+features at active patches to catch small movements that can be lost in
+global averages. It needs no extra weights or hand annotations.
+
+This mode trades some speed and residual storage for a stricter reuse
+decision. Moving boundaries and temporal changes are proxies for motion,
+so inspect the rendered frames when contact or occlusion matters. Omitting
+`--motion-guard` keeps the single fixed-threshold gate. Omitting both
+options disables cross-step feature reuse.
+
+Under `stages.denoise.denoise.features`, `motion` contains per-pass risk
+and the zero-based peak latent cell in time, row, column order.
+`groups[].decisions` records the effective limit, active-region drift
+and the decision. `hit_steps` at the top level counts complete hits,
+`partial_steps` lists partial hits and `skipped_calls` counts individual
+block calls saved. See [motion protection tests and scoring](benchmarks/references/README.md#motion-aware-feature-reuse).
+
 ### Sol INT8 video decoding
 
 Select `--video-decoder sol-int8` independently of the denoiser. The

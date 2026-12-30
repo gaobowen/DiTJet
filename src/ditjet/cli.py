@@ -140,6 +140,11 @@ def main(argv=None):
         help="RES 20 middle residual reuse threshold, 0 disables",
     )
     p.add_argument(
+        "--motion-guard",
+        action="store_true",
+        help="Tighten RES 20 reuse per layer group using local video motion and feature drift",
+    )
+    p.add_argument(
         "--fast-ffn", action="store_true", help="Fuse H3 SwiGLU and write FFN chunks directly"
     )
     p.add_argument(

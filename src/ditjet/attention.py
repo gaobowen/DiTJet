@@ -172,7 +172,7 @@ def configure_attention(blocks, state, opts, device, stats, plan):
 
         # The residual is already allocated. The range wrapper may also
         # retain its BF16 input while inner blocks execute.
-        headroom = stats.get("features", {}).get("bytes", 0)
+        headroom = stats.get("features", {}).get("input_bytes", 0)
         placement = plan_joint(
             [block_bytes(b) for b in blocks],
             weight_budget(opts) - headroom,

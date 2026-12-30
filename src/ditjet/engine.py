@@ -157,7 +157,7 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
     for key, module in model.named_children():
         if key != "transformer_blocks":
             module.to(device)
-    reuse = prepare_reuse(model, state, opts, stats)
+    reuse = prepare_reuse(model, state, opts, stats, scheduler=pipe.scheduler)
     placement = None
     if opts.qkv_chunk or opts.ref_kv_blocks or opts.joint_kv or opts.fast_attention:
         from .attention import configure_attention

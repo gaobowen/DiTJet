@@ -264,7 +264,7 @@ def stream_blocks(
         return
     sizes = [block_bytes(block) for block in blocks]
     if placement is None:
-        headroom = report["features"]["bytes"] if reuse_span is not None else 0
+        headroom = report["features"]["input_bytes"] if reuse_span is not None else 0
         plan = plan_blocks(sizes, weight_budget(options, reserve) - headroom, options.prefetch)
     else:
         plan = placement
@@ -285,8 +285,7 @@ def stream_blocks(
     def segment(i):
         if reuse_span is None:
             return 0
-        lo, hi = reuse_span
-        return int(i >= lo) + int(i >= hi)
+        return sum(i >= boundary for boundary in reuse_span)
 
     # Never enqueue a copy across a conditional range. This also handles a
     # fully resident prefix or tail and odd numbers of swapped middle blocks.
