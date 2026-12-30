@@ -471,6 +471,63 @@ The benchmark checks exact BF16 outputs before timing each pair.
 
 ### Memory controls
 
+Use `--vram-profile 7g`, `--vram-profile 14g` or `--vram-profile open`
+to select a device target. The Python equivalent is
+`Options(sampler="res20", vram_profile="14g")`. Without a profile the original
+manual planning budget defaults to 7168 MiB.
+
+| Device target | PyTorch allocation ceiling | Planning limit before the workspace reserve |
+| --- | ---: | ---: |
+| `7g` | 6,528 MiB | 6,528 MiB |
+| `14g` | 13,696 MiB | 13,696 MiB |
+| `open` | No additional limit | Visible device capacity |
+
+Finite profiles leave 640 MiB for CUDA and other allocations outside PyTorch.
+That allowance is an estimate. Check actual device use on your hardware.
+DiTJet respects a tighter existing allocator limit, accounts for free VRAM
+and restores the previous limit on exit. The CUDA allocator setting applies
+to the process. Use one generation at a time on that device. The separate
+`--reserve-mib` defaults to 1536 MiB inside the planning limit.
+When the allocator uses fixed segments, streamed RES 20 requests
+try to leave another 256 MiB for fragmentation while preserving
+the selected KV depth. The profile records this separately as
+`adaptive.allocator_margin_bytes`.
+
+For the original H3 RES 20 backend, the profiles also enable adaptive
+placement and chunking. For example, on a device with sufficient VRAM:
+
+```bash
+PYTORCH_ALLOC_CONF=expandable_segments:True HF_HUB_OFFLINE=1 ditjet generate \
+  --sampler res20 --vram-profile 14g --seed 45 \
+  --prompt "The woman in <Picture 1> lifts the yellow mug, sips and puts it down." \
+  --reference image=benchmarks/references/person.png --reference-image-short-edge 512 \
+  --int8-cache .ditjet/int8-cache --refmod-cache .ditjet/refmod \
+  --text-quantization int4 --quantization mixed-int4 --int4-edge-blocks 4 \
+  --compact-weights --joint-kv --ref-kv-blocks 8 --ref-kv-interval 2 \
+  --fast-ffn --fast-attention --feature-threshold 0.12 --motion-guard \
+  --token-recompute --token-history int8 --detail-guard \
+  --output outputs/person-14g.mp4 --profile outputs/person-14g.json
+```
+
+- The single-pass text stack uses two streaming slots when prefetch and
+  device memory permit. This avoids retaining text weights during the
+  largest vision and text activations.
+- With joint KV planning, a complete INT8 history slab can stay on GPU while
+  some weights stream. The planner protects space for the reference cache,
+  swap slots and a substantial fraction of the DiT weights. On smaller
+  budgets, the pinned history path keeps one compressed staging slot on GPU.
+- Eligible resident projections expand once to BF16 during upload. Releasing
+  the packed device allocation keeps only the extra BF16 bytes in the budget.
+  Swapped matrices expire at the end of each block. The profile records
+  packed upload bytes separately from `adaptive.resident_device_bytes`.
+- QKV and FFN chunk sizes depend on the packed row count, projection widths
+  and workspace. A positive `--qkv-chunk` sets an upper bound with a profile.
+  Every query still attends to all keys. In `stages.denoise.denoise`, inspect
+  `adaptive`, `features.tokens` and `plan` for actual placement and chunk sizes.
+
+See the [three-profile comparison](benchmarks/references/README.md#adaptive-residency)
+for the matched cases and scores.
+
 The engine maps checkpoint shards and loads components by stage. It releases
 the text encoder, runs the prompt projection and token refiner once, then
 releases their weights before sizing the denoiser's resident layers. The
@@ -481,7 +538,7 @@ rows for a step together. Use `--no-adaln-cache` to run the original projections
 The planner uses free memory and `--vram-mib` to choose a resident prefix and
 one or two swap buffers. A second buffer enables asynchronous prefetch via
 pinned host memory and a CUDA stream. Use `--no-prefetch` to force synchronous
-copies. The budget is a placement target. It is **not a hard process limit**.
+copies. The manual `--vram-mib` budget controls placement only.
 `--reserve-mib` leaves room for activations, conversions and workspaces.
 Profiles report PyTorch peak allocation and reservation per stage. Each streamed
 block records its weight size, CUDA timings, swap traffic and peak allocation.

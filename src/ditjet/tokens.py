@@ -129,7 +129,7 @@ class TokenContext:
 
 
 def allocate_context(blocks, bounds, video, prompt, width, opts, info, state):
-    """Keep history on device when the entire model fits, otherwise use pinned host RAM."""
+    """Account for the full INT8 slab before committing weights and reference KV."""
     from .memory import block_bytes, weight_budget
 
     total = state.get("token_tags").numel()
@@ -173,8 +173,13 @@ def allocate_context(blocks, bounds, video, prompt, width, opts, info, state):
         if opts.ref_kv_blocks:
             refs = sum(state.get("num_condition_" + k + "_rows", 0) for k in ("audio", "video"))
             kv = 2 * refs * blocks[0].attn.inner_dim * prompt.element_size() * opts.ref_kv_blocks
-        required = sum(block_bytes(layer) for layer in blocks) + info["input_bytes"] + kv + size
-        host = required > weight_budget(opts)
+        sizes = [block_bytes(layer) for layer in blocks]
+        budget = weight_budget(opts) - info["input_bytes"]
+        host = sum(sizes) + kv + size > budget
+        if compact and opts.adaptive and opts.joint_kv:
+            from .adaptive import history_fits
+
+            host = not history_fits(sizes, budget, size, kv, opts.prefetch)
     if host:
         import psutil
 

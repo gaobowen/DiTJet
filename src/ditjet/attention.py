@@ -167,7 +167,7 @@ def refresh_plan(plan, start, count, interval, restart):
 
 
 def configure_attention(blocks, state, opts, device, stats, plan):
-    stats["qkv_chunk"] = opts.qkv_chunk
+    chunk = opts.qkv_chunk
     cache = None
     start = 0
     refresh = []
@@ -182,7 +182,7 @@ def configure_attention(blocks, state, opts, device, stats, plan):
         attn = blocks[0].attn
         dtype = state.get("prompt_embeds").dtype
         unit = 2 * count * attn.inner_dim * dtype.itemsize
-    if opts.joint_kv and device.type == "cuda":
+    if (opts.joint_kv or opts.adaptive) and device.type == "cuda":
         from .memory import block_bytes, plan_compact, plan_joint, weight_budget
 
         # The residual is already allocated. The range wrapper may also
@@ -194,15 +194,65 @@ def configure_attention(blocks, state, opts, device, stats, plan):
             planner = plan_compact
             if "features" in stats:
                 extra["span"] = (stats["features"]["first"], stats["features"]["stop"])
-        placement = planner(
-            [block_bytes(b) for b in blocks],
-            weight_budget(opts) - headroom,
-            opts.prefetch,
-            depth,
-            unit,
-            **extra,
-        )
+        sizes = [block_bytes(b) for b in blocks]
+        budget = weight_budget(opts) - headroom
+
+        def place(room):
+            return planner(sizes, room, opts.prefetch, depth, unit, **extra)
+
+        placement = place(budget)
+        if opts.adaptive:
+            from .adaptive import allocator_margin, chunks, free_bytes
+
+            weight_room = budget
+            margin = allocator_margin() if placement.swapped else 0
+            if margin and budget - margin >= max(sizes):
+                guarded = place(budget - margin)
+                if guarded.kv_blocks == placement.kv_blocks:
+                    placement = guarded
+                    budget -= margin
+            rows = state.get("token_tags").numel()
+            first = blocks[0]
+            hidden = first.norm1.weight.numel()
+            chunk, ffn = chunks(
+                rows,
+                hidden,
+                first.attn.inner_dim,
+                first.ff.ff.net[2].in_features,
+                opts.reserve_mib * MIB,
+                budget,
+                opts.qkv_chunk,
+                streaming=bool(placement.swapped),
+            )
+            for block in blocks:
+                block.ff.chunk = ffn
+                block.ff.adaptive = True
+            # On a partially resident 14 GiB stack leave room for some hot
+            # expanded weights. Protect the KV prefix and both DMA slots.
+            if (
+                opts.compact_weights
+                and opts.prefetch
+                and placement.swapped
+                and budget >= 8192 * MIB
+                and opts.int8_kernel in ("auto", "fused")
+                and free_bytes(placement, sizes) < 128 * MIB
+            ):
+                alt = place(budget - 128 * MIB)
+                if (alt.kv_blocks, alt.slots) == (
+                    placement.kv_blocks,
+                    placement.slots,
+                ) and alt.resident >= placement.resident - 1:
+                    from dataclasses import replace
+
+                    placement = replace(alt, budget=budget)
+            stats["adaptive"] = {
+                "rows": rows,
+                "qkv_chunk": chunk,
+                "ffn_chunk": ffn,
+                "allocator_margin_bytes": weight_room - budget,
+            }
         depth = placement.kv_blocks
+    stats["qkv_chunk"] = chunk
     if opts.ref_kv_blocks:
         size = unit * depth
         if size > (opts.vram_mib - opts.reserve_mib) * MIB:
@@ -226,11 +276,11 @@ def configure_attention(blocks, state, opts, device, stats, plan):
         stats["attention"] = "dense-fused-norm-rope" if device.type == "cuda" else "dense"
         fast_stats = stats["fast_attention"] = {}
     for i, block in enumerate(blocks):
-        if opts.fast_attention or opts.qkv_chunk or i < depth or opts.token_recompute:
+        if opts.fast_attention or chunk or i < depth or opts.token_recompute:
             slot = cache[i] if i < depth else None
             block.attn.set_processor(
                 ChunkedAttention(
-                    opts.qkv_chunk,
+                    chunk,
                     opts.fused_rope,
                     start=start,
                     cache=slot,

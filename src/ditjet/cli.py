@@ -12,6 +12,7 @@ from .config import (
     SAMPLERS,
     TEXT_MODES,
     VIDEO_DECODERS,
+    VRAM_PROFILES,
     Options,
 )
 from .engine import generate, prequantize
@@ -112,7 +113,14 @@ def main(argv=None):
         "--reference-image-short-edge", type=int, help="Resize Ref2VA images (H3 default 2048)"
     )
     p.add_argument("--profile", type=Path, help="Write stage and layer timings to JSON")
-    for name in ("width", "height", "frames", "steps", "seed", "vram_mib", "reserve_mib", "tile"):
+    memory = p.add_mutually_exclusive_group()
+    memory.add_argument("--vram-mib", type=int, help="Manual planning budget (default 7168 MiB)")
+    memory.add_argument(
+        "--vram-profile",
+        choices=VRAM_PROFILES,
+        help="Device target and adaptive H3 RES 20 memory planning",
+    )
+    for name in ("width", "height", "frames", "steps", "seed", "reserve_mib", "tile"):
         p.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(Options, name))
     p.add_argument(
         "--quantization", choices=DIT_MODES, default=Options.quantization, help="DiT layers"
@@ -132,7 +140,7 @@ def main(argv=None):
         "--qkv-chunk",
         type=int,
         default=0,
-        help="Max rows per Q/K/V projection and query batch (0 disables)",
+        help="Q/K/V row ceiling (0 lets RES 20 profiles choose, otherwise disables chunking)",
     )
     p.add_argument(
         "--ref-kv-blocks",

@@ -9,7 +9,27 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from .config import MIB
+from .config import MIB, VRAM_PROFILES
+
+
+@contextmanager
+def allocator_limit(options, device):
+    """Scope a device profile to this request, preserving a stricter caller cap."""
+    limit = VRAM_PROFILES.get(options.vram_profile)
+    if limit is None:
+        yield
+        return
+    total = torch.cuda.get_device_properties(device).total_memory
+    previous = torch.cuda.get_per_process_memory_fraction(device)
+    fraction = min(previous, limit * MIB / total)
+    if fraction < previous:
+        torch.cuda.empty_cache()
+        torch.cuda.set_per_process_memory_fraction(fraction, device)
+    try:
+        yield
+    finally:
+        if fraction < previous:
+            torch.cuda.set_per_process_memory_fraction(previous, device)
 
 
 def available_bytes():
@@ -173,8 +193,11 @@ def plan_compact(sizes, budget, prefetch, requested, bytes_per_kv, span=None):
 
 def weight_budget(options, reserve=None):
     torch.cuda.empty_cache()
-    free, _ = available_bytes()
-    limit = options.vram_mib * MIB - torch.cuda.memory_allocated()
+    free, total = available_bytes()
+    limit = options.vram_mib * MIB
+    if options.vram_profile:
+        limit = min(limit, round(torch.cuda.get_per_process_memory_fraction() * total))
+    limit -= torch.cuda.memory_allocated()
     return min(limit, free) - (reserve or options.reserve_mib) * MIB
 
 
@@ -265,7 +288,7 @@ class _Slot:
         self.bindings = []
 
 
-def _upload_residents(blocks, indices, sizes, device, report):
+def _upload_residents(blocks, indices, sizes, device, report, expansions):
     """Coalesce the one-time upload, rotating two pinned buffers even without swaps."""
     start = time.perf_counter()
     size = max(sizes[i] for i in indices)
@@ -288,7 +311,18 @@ def _upload_residents(blocks, indices, sizes, device, report):
         slot = _Slot(sizes[i], device, stream, staging=staging[lane])
         slot.load(blocks[i], stats)
         slot.bind()
+        if i in expansions:
+            from .adaptive import expand_resident
+
+            try:
+                expand_resident(blocks[i], expansions[i])
+            except (ImportError, RuntimeError) as exc:
+                if any(layer.kernel != "auto" for layer in expansions[i]):
+                    raise
+                report["adaptive"]["expansion_fallback"] = type(exc).__name__
+                del expansions[i]
         pending[lane] = slot.ready
+        del slot
     for event in pending:
         if event is not None:
             event.synchronize()
@@ -348,12 +382,34 @@ def stream_blocks(
         report["cross_group_prefetches"] = 0
 
     report["resident_weight_bytes"] = sum(sizes[i] for i in resident)
+    expansions = {}
+    if "adaptive" in report and options.prefetch and resident:
+        from .adaptive import expansion_plan, free_bytes
+
+        spare = free_bytes(plan, sizes)
+        features = report.get("features", {})
+        tokens = features.get("tokens", {})
+        if tokens.get("storage") == "pinned":
+            # Leave a contiguous replay-sized gap. A few cached projections
+            # can otherwise force allocator retries during selective updates.
+            spare = max(0, spare - features["input_bytes"] - tokens["staging_bytes"])
+        expansions, _ = expansion_plan(blocks, resident, spare, reuse_span)
     uploaded = (
         placement is not None
         and options.prefetch
         and resident
-        and _upload_residents(blocks, resident, sizes, device, report)
+        and _upload_residents(blocks, resident, sizes, device, report, expansions)
     )
+    if "adaptive" in report:
+        if not uploaded:
+            expansions = {}
+        growth = sum(block_bytes(blocks[i]) - sizes[i] for i in expansions)
+        report["adaptive"].update(
+            expanded_layers=sorted(expansions),
+            expanded_projections=sum(map(len, expansions.values())),
+            expansion_growth_bytes=growth,
+            resident_device_bytes=report["resident_weight_bytes"] + growth,
+        )
     if plan.slots == 2:
         stream.wait_stream(torch.cuda.current_stream())
     stats = [{"copies": [], "runs": [], "bytes": 0, "peak": 0, "extra": 0} for _ in blocks]
@@ -418,6 +474,11 @@ def stream_blocks(
             }
             for i, s in enumerate(stats)
         ]
+        if "adaptive" in report:
+            report["adaptive"]["saved_expansions"] = sum(
+                len(modules) * max(0, len(stats[i]["runs"]) - 1)
+                for i, modules in expansions.items()
+            )
         report["swap_h2d_bytes"] = sum(s["h2d_bytes"] for s in report["layers"])
         report["swap_h2d_ms"] = sum(s["h2d_ms"] for s in report["layers"])
     finally:

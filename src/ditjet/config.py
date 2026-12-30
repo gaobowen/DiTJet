@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MIB = 1024**2
+# Device targets leave space outside PyTorch for the CUDA context and libraries.
+VRAM_PROFILES = {"7g": 7 * 1024 - 640, "14g": 14 * 1024 - 640, "open": None}
 MODES = ("int8", "fp8", "w6a8", "bf16")
 TEXT_MODES = (*MODES, "int4")
 DIT_MODES = (*MODES, "mixed-int4")
@@ -21,7 +23,7 @@ class Options:
     seed: int = 42
     quantization: str = "int8"
     text_quantization: str = "bf16"
-    vram_mib: int = 7168
+    vram_mib: int | None = None
     reserve_mib: int = 1536
     prefetch: bool = True
     adaln_cache: bool = True
@@ -52,8 +54,21 @@ class Options:
     token_history: str | None = None
     compact_weights: bool = False
     detail_guard: bool = False
+    vram_profile: str | None = None
+
+    @property
+    def adaptive(self):
+        return self.vram_profile is not None and self.denoiser == "h3" and self.sampler == "res20"
 
     def __post_init__(self):
+        if self.vram_profile is not None and self.vram_profile not in VRAM_PROFILES:
+            raise ValueError("Unknown VRAM profile")
+        limit = VRAM_PROFILES.get(self.vram_profile)
+        if limit is not None and self.vram_mib not in (None, limit):
+            raise ValueError("vram_mib conflicts with the selected VRAM profile")
+        if self.vram_mib is None and self.vram_profile != "open":
+            object.__setattr__(self, "vram_mib", limit or 7168)
+
         if self.video_decoder not in VIDEO_DECODERS:
             raise ValueError("Unknown H3 video decoder")
         if self.refine_steps < 0 or not 0 < self.refine_sigma < 1:
@@ -136,7 +151,9 @@ class Options:
         edge = self.reference_image_short_edge
         if edge is not None and (edge < 32 or edge % 32):
             raise ValueError("reference_image_short_edge must be a positive multiple of 32")
-        if not 0 < self.reserve_mib < self.vram_mib:
+        if self.reserve_mib <= 0 or (
+            self.vram_mib is not None and self.reserve_mib >= self.vram_mib
+        ):
             raise ValueError("require 0 < reserve_mib < vram_mib")
         if not 0 <= self.seed < 2**64:
             raise ValueError("seed must be an unsigned 64-bit integer")

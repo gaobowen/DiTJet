@@ -17,6 +17,7 @@ def settings(
     tokens=False,
     history=False,
     transport=False,
+    adaptive=False,
 ):
     inputs = report.get("input_sha256", [])
     if report["workflow"] != "t2va" and not inputs:
@@ -26,6 +27,17 @@ def settings(
     options.setdefault("token_history", "bf16" if options["token_recompute"] else None)
     for key in ("compact_weights", "detail_guard"):
         options.setdefault(key, False)
+    options.setdefault("vram_profile", None)
+    if adaptive:
+        if any((p0, mixed, features, guard, tokens, history, transport)):
+            raise ValueError("Compare adaptive planning independently")
+        if options.get("denoiser") != "h3" or options.get("sampler") != "res20":
+            raise ValueError("Expected adaptive H3 RES 20")
+        options.pop("vram_profile")
+        options.pop("qkv_chunk", None)
+        options["effective_kv"] = (
+            report["stages"]["denoise.denoise"].get("plan", {}).get("kv_blocks")
+        )
     if transport:
         if (
             any((p0, mixed, features, guard, tokens, history))
@@ -93,9 +105,10 @@ def settings(
         for key in ("qkv_chunk", "ref_kv_blocks", "ref_kv_interval", "text_quantization"):
             options.pop(key, None)
     options.pop("fused_rope", None)
-    if guard or tokens or history or transport:
-        if not options.get("feature_threshold"):
-            raise ValueError("Motion comparison requires enabled feature reuse")
+    motion = guard or tokens or history or transport
+    if motion and not options.get("feature_threshold"):
+        raise ValueError("Motion comparison requires enabled feature reuse")
+    if motion or adaptive:
         for key in ("int8_kernel", "fused_rope"):
             options[key] = report["options"].get(key)
     options.setdefault("sampler", "res20" if recipe == "r2v" else "euler")
@@ -165,7 +178,9 @@ def summarize(path, report):
         "prepare_s": denoise.get("prepare_seconds"),
         "int8_kernel": report["options"].get("int8_kernel", "torch"),
         "attention": denoise.get("attention", "dense"),
-        "qkv_chunk": opts.get("qkv_chunk", 0),
+        "qkv_chunk": denoise.get("qkv_chunk", opts.get("qkv_chunk", 0)),
+        "vram_profile": opts.get("vram_profile"),
+        "adaptive": denoise.get("adaptive"),
         "ref_kv_blocks": opts.get("ref_kv_blocks", 0),
         "ref_kv_interval": opts.get("ref_kv_interval", 2),
         "reference_kv": denoise.get("reference_kv"),
@@ -209,6 +224,7 @@ def compare(
     tokens=False,
     history=False,
     transport=False,
+    adaptive=False,
 ):
     reports = [json.loads(p.read_text()) for p in paths]
     flags = {
@@ -219,6 +235,7 @@ def compare(
         "tokens": tokens,
         "history": history,
         "transport": transport,
+        "adaptive": adaptive,
     }
     common = settings(reports[0], **flags)
     if any(settings(r, **flags) != common for r in reports[1:]):
@@ -287,6 +304,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Compare compact weight transfers and detail protection with matched INT8 history",
     )
+    parser.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="Compare automatic chunks and residency at the same VRAM limit",
+    )
     args = parser.parse_args()
     print(
         json.dumps(
@@ -299,6 +321,7 @@ if __name__ == "__main__":
                 tokens=args.token_recompute,
                 history=args.token_history,
                 transport=args.transport,
+                adaptive=args.adaptive,
             ),
             indent=2,
         )

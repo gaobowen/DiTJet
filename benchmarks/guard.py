@@ -90,6 +90,7 @@ def check_inputs(profiles, case, uuid):
     transport = profiles[2]["options"].get("compact_weights", False) or profiles[2]["options"].get(
         "detail_guard", False
     )
+    adaptive = profiles[2]["options"].get("vram_profile") is not None
     common = None
     for i, p in enumerate(profiles):
         check_profile(case, p)
@@ -100,7 +101,19 @@ def check_inputs(profiles, case, uuid):
         codec = opts.pop("token_history", "bf16" if selective else None)
         compact = opts.pop("compact_weights", False)
         detail = opts.pop("detail_guard", False)
-        if (compact or detail) and (i != 2 or not history):
+        profile = opts.pop("vram_profile", None)
+        if adaptive:
+            if (
+                (profile is not None) != (i == 2)
+                or not history
+                or (compact, detail) != (i > 0, i > 0)
+            ):
+                raise ValueError(
+                    "Expected a matched compact/detail baseline and adaptive candidate"
+                )
+            if i == 2:
+                opts["qkv_chunk"] = profiles[1]["options"]["qkv_chunk"]
+        elif (compact or detail) and (i != 2 or not history):
             raise ValueError("Expected transport/detail changes only on the selective candidate")
         expected = (None, "int8" if transport else "bf16", "int8")
         if history and (not tokens or codec != expected[i]):

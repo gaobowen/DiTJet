@@ -1064,3 +1064,172 @@ The market and two-reference outputs each matched their baseline
 MP4s byte for byte. The shoulder occlusion retained 0.9361 region
 SSIM and 2.7600 temporal MAE. The events measure visible prompt
 completion. They cannot establish a hidden object's physical path.
+
+## Adaptive residency
+
+The baseline is `d06aded` with fixed 4,096-row QKV and 1,024-row FFN
+chunks. Both sides use the same reference digests and order, 512 × 288
+geometry, 124 frames, 24 fps, per-case seed, RES 20 schedule, verified
+warm caches and protection settings. Each timed run launches in its own
+process on physical A100 PCIe 40 GB number 4. All allocator limits use
+the same 1,536 MiB workspace reserve. CUDA saw 40,339 MiB on this board.
+
+### Reproduction
+
+Select the assigned GPU before launching Python. Run from the repository
+root with the two revisions in separate checkouts, sharing prepared
+weights and cache paths. Set `baseline` to the checkout at `d06aded`.
+The example assumes the dependencies are installed in the active
+environment. Use fresh output filenames.
+
+```bash
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+export OMP_NUM_THREADS=6 MKL_NUM_THREADS=6
+common=(--recipe r2v --refmod-cache .ditjet/p6/refmod --ref-kv-blocks 8
+  --ref-kv-interval 2 --text-quantization int4 --quantization mixed-int4
+  --int4-edge-blocks 4 --joint-kv --feature-threshold 0.12
+  --fast-ffn --fast-attention --motion-guard --token-recompute
+  --token-history int8 --compact-weights --detail-guard)
+for mode in 7g 14g open; do
+  case "$mode" in
+    7g) budget=(--allocator-mib 6528 --vram-mib 6528) ;;
+    14g) budget=(--allocator-mib 13696 --vram-mib 13696) ;;
+    open) budget=(--vram-mib 40339) ;;
+  esac
+  for scene in person market pair; do
+    prefix="outputs/profiles-$scene-$mode"
+    PYTHONPATH="$baseline/src" python "$baseline/benchmarks/r2v.py" \
+      "${common[@]}" --case "$scene" "${budget[@]}" --qkv-chunk 4096 \
+      --output "$prefix-before.mp4"
+    PYTHONPATH="$PWD/src" python benchmarks/r2v.py \
+      "${common[@]}" --case "$scene" --vram-profile "$mode" \
+      --output "$prefix-after.mp4"
+    python benchmarks/compare.py --adaptive "$prefix-before.json" "$prefix-after.json"
+  done
+done
+```
+
+For each scene, pass all six MP4s in the same order to
+`benchmarks/quality.py --case` and `benchmarks/motion.py`.
+Use `benchmarks/guard.py --case` with the existing 7 GiB no-reuse
+control and the matching 7 GiB before/after pair. The control uses
+the same inputs, schedule, precision and KV prefix. Reuse local
+measurements across profiles only after checking exact file digests.
+The `--adaptive` comparison checks the device, allocator limit, planning
+limit, active KV depth, feature protection, quantization and kernels.
+
+### What changed
+
+The bounded profiles allow 640 MiB outside PyTorch. The manual baseline
+and adaptive builds both used expandable segments for the comparison.
+In a preliminary run without that setting the 14 GiB baseline failed to
+allocate a 250 MiB intermediate during two-image text conditioning.
+Only complete runs with the common allocator configuration enter the
+comparison. A final separate check used the default allocator.
+
+The joint planner can place the compressed history on device before all
+weights fit. This requires enough budget after KV for the prefetch slots,
+at least three quarters of the weight bytes and a history allocation of at
+most one sixteenth of that budget. When all weights fit, history must fit
+alongside them. With pinned history, a replay-sized gap takes precedence
+over optional BF16 expansions. The streamed FFN estimate leaves an extra
+128 MiB of allocator headroom.
+
+A BF16 projection uses the same expansion kernel at upload and releases
+the device copy of its packed codes and scales. Only resident modules
+qualify. The `saved_expansions` counter counts subsequent block visits
+after the first expansion. It excludes reuse between chunks in one call.
+The ordinary small-row automatic GEMM path and explicit GEMM kernels
+remain available on their original projections.
+
+The tile probe on this A100 compared BF16 FFN output with 1,024-row
+evaluation. A 2,048-row tile produced differences. A 3,072-row tile
+matched on both single-reference shapes but changed the final partial
+tile on the longer sequence. The planner therefore preserves the final
+sub-1,024 rows, including short selective calls, and uses tested full
+tiles. This is a measured property of these shapes and this software
+stack. Other GEMM implementations can have different rounding.
+
+### Results
+
+All nine pairs produced byte-identical MP4s including audio. One
+measurement per cell, one seed per scene. Differences of a fraction
+of a second can fall within system variation. Times include warm-cache
+verification, conditioning, denoising, decoding and MP4 export. Device
+peaks are the largest 500 ms samples across the three cases.
+
+| Target | Total s | Reduction | Text s | Denoise s | Repeated DiT H2D GiB | History both ways GiB | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 GiB | 58.62 → 56.76 | 3.17% | 7.16 → 6.46 | 41.05 → 40.29 | 151.84 → 151.84 | 1.08 → 1.08 | 6,795 → 7,009 |
+| 14 GiB | 60.74 → 56.65 | 6.73% | 8.85 → 6.50 | 41.62 → 40.12 | 38.41 → 45.37 | 1.08 → 0 | 13,895 → 14,229 |
+| Open | 61.17 → 56.34 | 7.90% | 9.02 → 6.46 | 41.91 → 39.69 | 0 → 0 | 0 → 0 | 16,253 → 39,873 |
+
+| Target | Scene | Total s | Denoise s | Resident layers | BF16 projections | Expansions saved | QKV / FFN rows |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 GiB | Person | 59.32 → 56.57 | 42.06 → 40.77 | 13 → 13 | 0 | 0 | 4096 / 3072 |
+| 7 GiB | Market | 55.08 → 53.63 | 37.20 → 36.66 | 13 → 13 | 0 | 0 | 4096 / 3072 |
+| 7 GiB | Pair | 61.46 → 60.07 | 43.89 → 43.42 | 12 → 12 | 0 | 0 | 4096 / 3072 |
+| 14 GiB | Person | 60.95 → 57.01 | 42.29 → 40.38 | 41 → 39 | 5 | 95 | 6739 / 3072 |
+| 14 GiB | Market | 57.62 → 52.77 | 38.02 → 36.39 | 41 → 39 | 5 | 95 | 6749 / 3072 |
+| 14 GiB | Pair | 63.63 → 60.16 | 44.55 → 43.57 | 40 → 39 | 3 | 57 | 7670 / 3072 |
+| Open | Person | 61.81 → 56.40 | 42.55 → 40.03 | 50 → 50 | 300 | 5244 | 6739 / 3072 |
+| Open | Market | 57.54 → 53.16 | 38.28 → 36.41 | 50 → 50 | 300 | 4632 | 6749 / 3072 |
+| Open | Pair | 64.16 → 59.47 | 44.92 → 42.62 | 50 → 50 | 300 | 4860 | 7670 / 4096 |
+
+On 14 GiB, allocating 388.41 MiB of activation history and a net
+120–241 MiB of BF16 projections displaced one or two compressed layers.
+The additional 6.96 GiB of repeated weight traffic exceeded the 1.08 GiB
+saved on activation transfers. The shorter elapsed time includes a
+2.35 s reduction in text conditioning. On the open profile, replacing
+all packed matrices used an extra 23,517.6 MiB of resident storage.
+The 0.31 s mean gap between open and 14 GiB is small for this sample.
+
+The first paired trial used a 4,096-row FFN at 14 GiB. Its 62.39 s
+total and 45.68 s denoise dropped to 60.16 and 43.57 s after the extra
+workspace allowance. At 7 GiB the paired trial initially kept three
+BF16 projections and took 63.37 s with a 7,055 MiB peak. Prioritizing
+the pinned replay path reduced those to 60.07 s and 6,935 MiB. The
+table uses the revised policy for both affected pairs. The remaining
+seven placements and tile sizes were unchanged. Both preliminary clips
+matched their respective final files byte for byte.
+
+### Image, reference, local and motion scores
+
+All three profiles kept the same eight reference KV layers, feature
+decisions and selective rows. Scores below apply to both versions
+at all three budgets. MUSIQ uses 124 frames. DINOv2 scores below show
+the full image for the single-image cases. For the pair, they show
+the face crop on 96 common frames and the full market reference.
+The pair's full-frame similarity to the portrait was 0.1120.
+Local SSIM uses the corresponding full-update control. The grip follows
+a 64 × 64 crop. Rider and shoulder use the original fixed regions.
+The RAFT column is the 8-bit flow-warp MAE. The event column uses
+manual frame annotations keyed to the same video hashes.
+
+| Scene | MUSIQ | DINOv2 | Region | Local SSIM | P05 | Temporal MAE | RAFT | Events |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Person | 74.156 | 0.7632 | Grip | 0.9460 | 0.9196 | 4.6360 | 0.716 | 3/4 |
+| Market | 69.094 | 0.9362 | Rider | 0.9310 | 0.9221 | 2.2659 | 1.229 | 3/4 |
+| Pair | 69.166 | 0.4061 / 0.7992 | Shoulder | 0.9361 | 0.9182 | 2.7600 | 1.482 | 4/4 |
+
+The woman's hand already holds the mug at the start. The single-image
+market clip does not clearly show the rider overlapping a walker and
+separating. The two-reference case shows the rider pass behind the
+woman and reappear. Local SSIM was 0.9334 over frames 52–86 and
+0.9434 over frames 87–108. These scores quantify agreement with
+the reference run and visible events. They do not certify physical
+correctness or the identity of a person.
+
+### Fixed-segment allocator check
+
+With the default allocator the new text streaming strategy completed
+conditioning, then the 14 GiB pair ran out of contiguous space requesting
+84 MiB for SwiGLU. The final planner detects the active allocator. It
+tries to leave 256 MiB extra on streamed fixed-segment plans if the KV
+depth still fits. This allowance is zero with expandable segments.
+Separately from the table, the 14 GiB pair then completed in 59.64 s
+with 38 resident layers and a sampled peak of 14,177 MiB.
+The 7 GiB pair completed in 60.34 s with 11 resident layers and a
+6,843 MiB peak. Both fixed-segment clips matched the corresponding
+baseline MP4s exactly.

@@ -64,6 +64,7 @@ class PackedLinear(nn.Module):
         self.counters = counters if counters is not None else {}
         self.reuse = False
         self.expanded = None
+        self.register_buffer("resident_weight", None, persistent=False)
         self.in_features, self.out_features = layer.in_features, layer.out_features
         if mode == "w6a8" and self.in_features % 4:
             raise ValueError("W6 requires input width divisible by four")
@@ -82,6 +83,15 @@ class PackedLinear(nn.Module):
     def _count(self, name):
         self.counters[name] = self.counters.get(name, 0) + 1
 
+    def expand_bf16(self):
+        from . import kernels
+
+        if self.mode == "int4":
+            return kernels.expand4(self.packed, self.scale, self.in_features)
+        if self.packed.dtype == torch.uint8:
+            return kernels.expand_escaped(self.packed, self.scale, self.in_features)
+        return kernels.expand(self.packed, self.scale)
+
     def _packed_linear(self, x, out=None):
         def project(weight):
             if out is None:
@@ -91,6 +101,9 @@ class PackedLinear(nn.Module):
 
         four = self.mode == "int4"
         prefix = "int4_" if four else ""
+        if self.resident_weight is not None:
+            self._count(prefix + "resident")
+            return project(self.resident_weight)
         if self.expanded is not None:
             self._count(prefix + "chunk_reuse")
             return project(self.expanded)
@@ -111,12 +124,7 @@ class PackedLinear(nn.Module):
                     y = kernels.linear(x, self.packed, self.scale)
                     self._count(prefix + "gemm")
                     return y if out is None else out.copy_(y)
-                if four:
-                    weight = kernels.expand4(self.packed, self.scale, self.in_features)
-                elif escaped:
-                    weight = kernels.expand_escaped(self.packed, self.scale, self.in_features)
-                else:
-                    weight = kernels.expand(self.packed, self.scale)
+                weight = self.expand_bf16()
                 self._count(prefix + "fused")
             except (ImportError, RuntimeError) as exc:
                 if self.kernel != "auto" or isinstance(exc, torch.cuda.OutOfMemoryError):

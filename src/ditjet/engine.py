@@ -4,7 +4,7 @@ import gc
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from .checkpoint import EXPORTS, MANIFEST, SOL, verify
@@ -182,9 +182,19 @@ def _condition(pipe, block, state, model, device, opts, stats, scratch, vision):
     _prepare_blocks(
         text.layers, opts.text_quantization, device, scratch, "text_encoder", opts, stats
     )
+    # Text layers are visited once. Retaining a long prefix competes with
+    # the vision prompt and INT4 expansion without avoiding a single copy.
+    placement = None
+    if opts.adaptive and opts.prefetch and device.type == "cuda":
+        from .memory import Plan, block_bytes, weight_budget
+
+        size = max(block_bytes(layer) for layer in text.layers)
+        budget = weight_budget(opts)
+        if 2 * size <= budget:
+            placement = Plan(0, len(text.layers), 2, size, budget, ())
     pipe.text_encoder = model
     try:
-        with stream_blocks(text.layers, device, opts, stats):
+        with stream_blocks(text.layers, device, opts, stats, placement=placement):
             block(pipe, state)
     finally:
         pipe.text_encoder = None
@@ -250,7 +260,8 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
     reuse = prepare_reuse(model, state, opts, stats, scheduler=pipe.scheduler)
     placement = None
     if (
-        opts.qkv_chunk
+        opts.adaptive
+        or opts.qkv_chunk
         or opts.ref_kv_blocks
         or opts.joint_kv
         or opts.fast_attention
@@ -483,6 +494,10 @@ def generate(
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
         raise RuntimeError("H3 requires a CUDA PyTorch build with BF16 support (Ampere or newer)")
     device = torch.device("cuda", torch.cuda.current_device())
+    if opts.vram_profile == "open":
+        from .config import MIB
+
+        opts = replace(opts, vram_mib=torch.cuda.get_device_properties(device).total_memory // MIB)
     report = {
         "workflow": workflow,
         "revision": MANIFEST["revision"],
@@ -500,7 +515,9 @@ def generate(
         report["video_decoder_weights"] = SOL.copy()
     if opts.scratch:
         Path(opts.scratch).mkdir(parents=True, exist_ok=True)
-    with torch.inference_mode():
+    from .memory import allocator_limit
+
+    with allocator_limit(opts, device), torch.inference_mode():
         state = _state(prompt, opts, image, last_image, references)
         with stage("verify", stages, device) as stats:
             stats.update(

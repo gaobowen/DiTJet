@@ -12,7 +12,7 @@ from e2e import PROMPT, check_media
 from reference_cases import CASES, images
 
 from ditjet import Options, generate
-from ditjet.config import DIT_MODES, FASTH3, INT8_KERNELS, TEXT_MODES, VIDEO_DECODERS
+from ditjet.config import DIT_MODES, FASTH3, INT8_KERNELS, TEXT_MODES, VIDEO_DECODERS, VRAM_PROFILES
 
 PRESETS = {
     "ditjet": ("h3", "euler"),
@@ -64,6 +64,7 @@ def run(args):
         weights_dir=args.weights,
         seed=args.seed,
         vram_mib=args.vram_mib,
+        vram_profile=args.vram_profile,
         reserve_mib=args.reserve_mib,
         reference_image_short_edge=512,
         int8_cache=args.int8_cache if denoiser == "h3" else None,
@@ -77,7 +78,7 @@ def run(args):
     hardware = {
         "device": props.name,
         "uuid": str(props.uuid),
-        "allocator_limit_mib": args.allocator_mib,
+        "allocator_limit_mib": VRAM_PROFILES.get(args.vram_profile, args.allocator_mib),
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,
     }
@@ -193,11 +194,18 @@ def parse_args(argv=None):
     parser.add_argument("--weights", type=Path, default=Path("models/h3-comparison"))
     parser.add_argument("--int8-cache", type=Path, default=Path(".ditjet/int8-cache"))
     parser.add_argument("--allocator-mib", type=int)
-    parser.add_argument("--vram-mib", type=int, default=6528)
+    memory = parser.add_mutually_exclusive_group()
+    memory.add_argument("--vram-mib", type=int)
+    memory.add_argument("--vram-profile", choices=VRAM_PROFILES)
     parser.add_argument("--reserve-mib", type=int, default=1536)
     parser.add_argument("--full-verify", action="store_true")
     parser.add_argument("--seed", type=int)
     args = parser.parse_args(argv)
+    if args.vram_profile:
+        if args.allocator_mib is not None:
+            parser.error("The VRAM profile already configures the allocator")
+    elif args.vram_mib is None:
+        args.vram_mib = 6528
     if args.case:
         if args.prompt is not None or args.seed is not None:
             parser.error("Use --reference for a custom prompt or seed")

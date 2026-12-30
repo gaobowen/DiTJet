@@ -81,6 +81,7 @@ class ChunkedFF(nn.Module):
         super().__init__()
         self.ff = ff
         self.chunk = chunk
+        self.adaptive = False
         self.fast_stats = fast_stats
 
     def _chunk(self, src, dest):
@@ -98,7 +99,12 @@ class ChunkedFF(nn.Module):
         return dest.copy_(self.ff(src))
 
     def forward(self, x):
-        if x.size(1) <= self.chunk and self.fast_stats is None:
+        split = self.chunk
+        if self.adaptive:
+            from .adaptive import ffn_splits
+
+            split = ffn_splits(x.size(1), self.chunk)
+        elif x.size(1) <= self.chunk and self.fast_stats is None:
             return self.ff(x)
         from .quant import PackedLinear
 
@@ -113,7 +119,7 @@ class ChunkedFF(nn.Module):
         try:
             for layer in linears:
                 layer.reuse = True
-            for dest, src in zip(result.split(self.chunk, 1), x.split(self.chunk, 1)):
+            for dest, src in zip(result.split(split, 1), x.split(split, 1), strict=True):
                 self._chunk(src, dest)
         finally:
             for layer in linears:
