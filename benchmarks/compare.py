@@ -7,11 +7,16 @@ import json
 from pathlib import Path
 
 
-def settings(report, *, p0=False, mixed=False, features=False, guard=False):
+def settings(report, *, p0=False, mixed=False, features=False, guard=False, tokens=False):
     inputs = report.get("input_sha256", [])
     if report["workflow"] != "t2va" and not inputs:
         raise ValueError("Missing conditioning media hashes")
     options = dict(report["options"])
+    options.setdefault("token_recompute", False)
+    if tokens:
+        if p0 or mixed or features or guard or not options.get("motion_guard"):
+            raise ValueError("Compare token recomputation independently with motion guard enabled")
+        options.pop("token_recompute")
     if guard and (p0 or mixed or features):
         raise ValueError("Compare motion protection independently of other optimizations")
     if guard or features:
@@ -53,7 +58,7 @@ def settings(report, *, p0=False, mixed=False, features=False, guard=False):
         for key in ("qkv_chunk", "ref_kv_blocks", "ref_kv_interval", "text_quantization"):
             options.pop(key, None)
     options.pop("fused_rope", None)
-    if guard:
+    if guard or tokens:
         if not options.get("feature_threshold"):
             raise ValueError("Motion comparison requires enabled feature reuse")
         for key in ("int8_kernel", "fused_rope"):
@@ -105,6 +110,7 @@ def summarize(path, report):
         "joint_kv": opts.get("joint_kv", False),
         "plan": denoise["plan"],
         "features": denoise.get("features"),
+        "token_recompute": opts.get("token_recompute", False),
         "motion_guard": opts.get("motion_guard", False),
         "fast_ffn": denoise.get("fast_ffn"),
         "fast_attention": denoise.get("fast_attention"),
@@ -153,9 +159,9 @@ def summarize(path, report):
     return result
 
 
-def compare(paths, *, p0=False, mixed=False, features=False, guard=False):
+def compare(paths, *, p0=False, mixed=False, features=False, guard=False, tokens=False):
     reports = [json.loads(p.read_text()) for p in paths]
-    flags = {"p0": p0, "mixed": mixed, "features": features, "guard": guard}
+    flags = {"p0": p0, "mixed": mixed, "features": features, "guard": guard, "tokens": tokens}
     common = settings(reports[0], **flags)
     if any(settings(r, **flags) != common for r in reports[1:]):
         raise ValueError("Model, hardware, prompt or inference settings differ")
@@ -208,6 +214,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Compare motion protection at fixed reuse threshold and kernel settings",
     )
+    parser.add_argument(
+        "--token-recompute",
+        action="store_true",
+        help="Compare selective and full group updates under the same motion guard",
+    )
     args = parser.parse_args()
     print(
         json.dumps(
@@ -217,6 +228,7 @@ if __name__ == "__main__":
                 mixed=args.mixed,
                 features=args.features,
                 guard=args.motion_guard,
+                tokens=args.token_recompute,
             ),
             indent=2,
         )

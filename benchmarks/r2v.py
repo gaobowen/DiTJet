@@ -49,6 +49,7 @@ def run(args):
         joint_kv=args.joint_kv,
         feature_threshold=args.feature_threshold,
         motion_guard=args.motion_guard,
+        token_recompute=args.token_recompute,
         fast_ffn=args.fast_ffn,
         fast_attention=args.fast_attention,
         int8_kernel=args.int8_kernel,
@@ -113,6 +114,14 @@ def run(args):
         assert layer["calls"] == count - skipped
     if opts.motion_guard:
         assert reuse["skipped_calls"] == sum(count - s["calls"] for s in denoise["layers"])
+    if opts.token_recompute:
+        info = reuse["tokens"]
+        assert info["saved_query_rows"] == sum(
+            (g["stop"] - g["first"]) * (info["rows"] - decision["query_rows"])
+            for g in reuse["groups"]
+            for decision in g["decisions"].values()
+            if "query_rows" in decision
+        )
     with profile.open("x") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
     print(recipe, report["elapsed_s"], report["media"])
@@ -135,6 +144,9 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--motion-guard", action="store_true", help="Gate reuse per layer group using video motion"
+    )
+    parser.add_argument(
+        "--token-recompute", action="store_true", help="Recompute only active local video rows"
     )
     parser.add_argument(
         "--fast-ffn", action="store_true", help="Fuse H3 SwiGLU and write FFN chunks directly"

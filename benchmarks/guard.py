@@ -47,14 +47,20 @@ def measurements(video, reference, ssim):
 def check_inputs(profiles, case, uuid):
     from reference_cases import check_profile
 
+    tokens = profiles[2]["options"].get("token_recompute", False)
     common = None
     for i, p in enumerate(profiles):
         check_profile(case, p)
         opts = dict(p["options"])
         guard = opts.pop("motion_guard", False)
         threshold = opts.pop("feature_threshold", 0)
-        if guard != (i == 2) or (threshold > 0) != (i > 0):
-            raise ValueError("Expected full, fixed reuse and guarded reuse in order")
+        selective = opts.pop("token_recompute", False)
+        if (
+            selective != (tokens and i == 2)
+            or guard != (i == 2 or (tokens and i == 1))
+            or (threshold > 0) != (i > 0)
+        ):
+            raise ValueError("Expected full, fixed and guarded or full, guarded and selective")
         if i == 2 and threshold != profiles[1]["options"]["feature_threshold"]:
             raise ValueError("Reuse thresholds differ")
         if (opts["width"], opts["height"], opts["sampler"], opts["denoiser"]) != (
@@ -122,12 +128,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=FOCUS, required=True)
     parser.add_argument("full", type=Path)
-    parser.add_argument("fixed", type=Path)
-    parser.add_argument("guarded", type=Path)
+    parser.add_argument("before", type=Path)
+    parser.add_argument("after", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Use a new output file")
-    data = evaluate([args.full, args.fixed, args.guarded], args.case)
+    data = evaluate([args.full, args.before, args.after], args.case)
     with args.output.open("x") as out:
         json.dump(data, out, indent=2, allow_nan=False)

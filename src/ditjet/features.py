@@ -53,6 +53,8 @@ class ResidualRange(nn.Module):
         self.guard = guard
         self.depth = depth
         self.video = None
+        self.history = None
+        self.offset = 0
         if guard is not None:
             stats["decisions"] = {}
         stats.update(hits=0, refreshes=0, hit_steps=[], relative_l1={}, bytes=delta.nbytes)
@@ -81,16 +83,28 @@ class ResidualRange(nn.Module):
                 self.stats["relative_l1"][str(step + 1)] = distance
                 hit = distance <= self.threshold
                 if self.guard is not None:
+                    video = self.guard.sample(x)
                     hit = self.guard.decide(
                         self.depth,
                         step + 1,
                         self.threshold,
                         distance,
-                        self.guard.sample(x),
+                        video,
                         self.video,
                         self.stats,
                     )
-                    self.video = None
+                    previous, self.video = self.video, None
+                    decision = self.stats["decisions"][str(step + 1)]
+                    if self.history is not None and decision["reason"] in ("local", "upstream"):
+                        from .tokens import active_rows
+
+                        active = active_rows(self.guard.grid, self.guard.active, video, previous)
+                        if kwargs or len(args) != 3:
+                            decision["fallback"] = "unsupported block arguments"
+                        elif active.numel() * 3 > video.size(0):
+                            decision["fallback"] = "broad motion"
+                        else:
+                            return self.history.recompute(self, x, args, active, decision)
                 if hit:
                     self.stats["hits"] += 1
                     self.stats["hit_steps"].append(step + 1)
@@ -100,8 +114,12 @@ class ResidualRange(nn.Module):
                 if self.guard is not None:
                     self.video = self.guard.sample(x)
                 self.delta.copy_(x)
-        for layer in self.layers:
-            x = layer(x, *args, **kwargs)
+        for i, layer in enumerate(self.layers):
+            if save and self.history is not None:
+                with self.history.bind(layer, self.offset + i):
+                    x = layer(x, *args, **kwargs)
+            else:
+                x = layer(x, *args, **kwargs)
         if save:
             torch.sub(x, self.delta, out=self.delta)
             self.stats["refreshes"] += 1
@@ -194,6 +212,13 @@ def prepare_reuse(model, state, opts, stats, *, scheduler=None):
         ranges.append(make(start, end, report, guard=guard, depth=depth))
         info["groups"].append(report)
     info["bytes"] = sum(group.delta.nbytes for group in ranges)
+    if opts.token_recompute:
+        from .tokens import allocate_context
+
+        history = allocate_context(layers, bounds, video, prompt, width, opts, info, state)
+        for group in ranges:
+            group.history = history
+            group.offset = group.stats["first"] - lo
     return bounds, GuardedRanges(ranges, info)
 
 

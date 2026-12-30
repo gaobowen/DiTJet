@@ -48,6 +48,7 @@ class Options:
     fast_ffn: bool = False
     fast_attention: bool = False
     motion_guard: bool = False
+    token_recompute: bool = False
 
     def __post_init__(self):
         if self.video_decoder not in VIDEO_DECODERS:
@@ -80,6 +81,8 @@ class Options:
             raise ValueError("Feature reuse requires original H3 RES 20")
         if self.motion_guard and not self.feature_threshold:
             raise ValueError("Motion guard requires a positive feature_threshold")
+        if self.token_recompute and not self.motion_guard:
+            raise ValueError("Token recomputation requires motion_guard")
         if (self.fast_ffn or self.fast_attention) and self.denoiser != "h3":
             raise ValueError("Fused FFN and Q/K normalization require original H3")
         if self.int8_kernel not in INT8_KERNELS:

@@ -550,3 +550,147 @@ hand on the handle. The market clips show no clear rider and walker
 overlap followed by separation. The double-reference clips show a blue
 rider reappearing over the shoulder. One visible event cannot establish
 the full trajectory through an occlusion.
+
+## Selective token recomputation
+
+Use the same physical GPU, model revision and warm caches for both runs.
+The baseline here uses `fcb8549` and the same motion guard as the candidate.
+The current code can run either version. The following example keeps
+only physical device 4 visible. Confirm its UUID on the target host first.
+
+```bash
+export CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 4 --query-gpu=uuid --format=csv,noheader)"
+case_name=person
+prefix="outputs/selective-$case_name-7g"
+budget=(--vram-mib 6528 --allocator-mib 6528)
+common=(--recipe r2v --case "$case_name" --quantization mixed-int4
+        --int4-edge-blocks 4 --joint-kv --text-quantization int4
+        --refmod-cache .ditjet/refmod --qkv-chunk 4096
+        --ref-kv-blocks 8 --ref-kv-interval 2 --fast-ffn --fast-attention)
+gate=(--feature-threshold 0.12 --motion-guard)
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" "${gate[@]}" \
+  --output "$prefix-before.mp4"
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" "${gate[@]}" \
+  --token-recompute --output "$prefix-after.mp4"
+python benchmarks/compare.py --token-recompute "$prefix-before.json" "$prefix-after.json"
+python benchmarks/quality.py --case "$case_name" "$prefix-before.mp4" "$prefix-after.mp4" \
+  --output "$prefix-quality.json"
+python benchmarks/motion.py "$prefix-before.mp4" "$prefix-after.mp4" \
+  --output "$prefix-flow.json"
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" --output "$prefix-full.mp4"
+python benchmarks/guard.py --case "$case_name" "$prefix-full.mp4" \
+  "$prefix-before.mp4" "$prefix-after.mp4" --output "$prefix-guard.json"
+```
+
+Repeat for `market` and `pair`. For uncapped runs on a 40 GB card use
+`budget=(--vram-mib 40960)` and change the prefix. Review the original
+clips and record the four events per case with `benchmarks/events.py`.
+The fixed measurement windows from the preceding section are for
+evaluation only. A timestamp shift also lowers local similarity.
+
+Use the candidate's `features.tokens.rows` as the packed sequence length
+for both versions. Multiply it by the total number of executed transformer
+blocks, then subtract `saved_query_rows` (zero for the baseline).
+This counts actual query and FFN input rows across the 50 main blocks.
+Key and value projections still cover every row in a partial block.
+A partial call also loads its full weights when the block is swapped.
+The history counters report copies separately from weight swaps.
+
+### Comparing whole-group and selective recomputation on A100
+
+Each row is one matched pair in the order whole → selective. All runs
+used physical GPU 4 on one A100 PCIe 40 GB with warm caches. The
+7 GiB target used a 6,528 MiB allocator limit and the same placement
+budget. Peak denotes 500 ms device samples. Sub-sample peaks can be
+higher. Open uses a 40,960 MiB placement budget with no allocator cap.
+
+| Case | Budget | Total seconds | Change | Denoise seconds | Peak MiB | Denoise swap GiB | Layer calls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | 7 GiB | 63.69 → 65.21 | +2.4% | 46.58 → 48.25 | 6843 → 6851 | 179.53 → 179.53 | 898 → 898 |
+| person | Open | 65.43 → 64.30 | -1.7% | 47.07 → 45.91 | 16819 → 18899 | 0.00 → 0.00 | 898 → 898 |
+| market | 7 GiB | 60.51 → 61.62 | +1.8% | 43.59 → 45.14 | 6837 → 6839 | 159.41 → 159.41 | 822 → 822 |
+| market | Open | 62.65 → 62.56 | -0.1% | 44.12 → 43.90 | 16823 → 18901 | 0.00 → 0.00 | 822 → 822 |
+| pair | 7 GiB | 67.05 → 72.75 | +8.5% | 50.10 → 53.95 | 7051 → 7023 | 169.47 → 174.77 | 860 → 860 |
+| pair | Open | 69.76 → 68.75 | -1.4% | 50.77 → 49.82 | 17171 → 19251 | 0.00 → 0.00 | 860 → 860 |
+
+Each partial invocation includes all non-target rows. The history
+is kept in pinned host memory for 7 GiB and device memory for Open.
+The table reports the two extra transfer directions for the capped case.
+
+| Case | Partial calls | Selected video rows per group update | Partial Q rows / dense | Q and FFN rows across all calls | D2H / H2D GiB |
+| --- | ---: | --- | ---: | ---: | ---: |
+| person | 50 | 404, 395, 372, 397 of 5328 | 90,110 / 336,950 | 6,051,622 → 5,804,782 | 10.14 / 2.67 |
+| market | 12 | 509 of 5328 | 23,160 / 80,988 | 5,547,678 → 5,489,850 | 10.14 / 0.64 |
+| pair | 38 | 497, 470, 543 of 5328 | 108,056 / 291,460 | 6,596,200 → 6,412,796 | 10.14 / 2.03 |
+
+Each version's MP4 hashes matched between budgets. We reused the three
+previously verified no-reuse videos generated under the 7 GiB budget and compared
+them against both versions in that budget. Scores apply to the identical
+uncapped outputs too.
+
+| Case | Whole SSIM | Region SSIM | Region SSIM P05 | Temporal MAE | Temporal error P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| person | 0.9671 → 0.9655 | 0.9424 → 0.9421 | 0.9293 → 0.9292 | 2.3261 → 2.3729 | 4.0811 → 4.0526 |
+| market | 0.9426 → 0.9326 | 0.9336 → 0.9316 | 0.9264 → 0.9227 | 2.2902 → 2.2701 | 5.7954 → 5.6104 |
+| pair | 0.9404 → 0.9371 | 0.9317 → 0.9207 | 0.9165 → 0.8949 | 2.7921 → 3.0085 | 4.5608 → 4.9181 |
+
+DINOv2 scores use center crops and, where applicable, detected face
+crops on common frames only. RAFT warp MAE measures errors between
+neighbouring frames in the same clip. It is independent of the separate
+no-reuse comparison above.
+
+| Case | MUSIQ | Person | Market | Shared face | Visible events / 4 | Warp MAE | Residual px/frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | 74.16 → 74.27 | 0.7623 → 0.7615 | — | 0.4949 → 0.5004 (124) | 3 → 3 | 0.716 → 0.711 | 0.139 → 0.139 |
+| market | 69.16 → 68.86 | — | 0.9345 → 0.9336 | — | 3 → 3 | 1.217 → 1.230 | 0.015 → 0.015 |
+| pair | 69.51 → 69.22 | 0.1135 → 0.1136 | 0.7929 → 0.7966 | 0.4056 → 0.4058 (97) | 4 → 4 | 1.479 → 1.479 | 0.328 → 0.328 |
+
+Event spans are one-based and inclusive. A dash means the action was
+absent or could not be confirmed from the rendered frames.
+
+| Case | Event | Whole | Selective |
+| --- | --- | ---: | ---: |
+| person | grasp | — | — |
+| person | lift | 12–28 | 12–28 |
+| person | sip | 33–78 | 33–78 |
+| person | return | 96–114 | 96–114 |
+| market | pedal | 4–43 | 3–42 |
+| market | depth | 1–101 | 1–101 |
+| market | walk | 1–46 | 3–48 |
+| market | occlusion | — | — |
+| pair | approach | 1–38 | 1–38 |
+| pair | turn | 33–60 | 33–61 |
+| pair | return | 68–92 | 67–92 |
+| pair | occlusion | 36–104 | 35–103 |
+
+### Interpretation
+
+Across the three cases, partial updates used 221,326 of 709,398
+query rows. The full denoising stack used 17,707,428 instead of
+18,195,500 rows, a 2.68% reduction. Both variants skipped equal numbers
+of full layer calls in each case. In the two-reference clip, the last
+group changed its protected pass from 8 to 14. The row counts account
+for this difference.
+
+Mean end-to-end time rose from 63.75 to 66.53 s with the 7 GiB target.
+The 2.03 GiB history wrote 10.14 GiB to the host per request and
+read back 0.64–2.67 GiB. An early attempt retained transient activations
+during copies and hit the 6,528 MiB allocator limit in the pair case.
+All selective runs above used a fixed 69–79 MiB staging buffer allocated
+before placement. This reduced the number of resident layers for the
+pair from 11 to 10 and added 5.30 GiB of weight transfers. The reference
+KV depth remained eight.
+
+With no cap, mean time fell from 65.95 to 65.21 s, including a change
+from 47.32 to 46.55 s for denoising. Keeping history on device increased
+the largest sampled peak by 2,080 MiB. These are single runs with one
+seed per case. Small differences can be timing noise. The feature stays
+opt-in, particularly for host-offloaded inference.
+
+The same 10 of 12 events were visible in both variants. Region SSIM
+declined most around the shoulder in the two-reference case. At frame
+80 it fell from 0.9167 to 0.8873 against the same no-reuse clip. The
+associated mean temporal error increased from 2.7921 to 3.0085 across
+the evaluation window. Use the whole-group guard for this case when
+local fidelity matters. These measurements describe agreement with
+another generated clip and visible actions, without physical ground truth.

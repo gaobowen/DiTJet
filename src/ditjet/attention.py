@@ -36,6 +36,7 @@ class ChunkedAttention:
         self.stats = stats
         self.step = 0
         self.fast_stats = fast_stats
+        self.context = None
 
     def rotate(self, x, angles, i, j):
         if angles is None:
@@ -65,7 +66,19 @@ class ChunkedAttention:
         x = hidden_states
         if x.shape[0] != 1 or attn.fused_projections:
             raise ValueError("Expected one packed H3 sequence with separate Q/K/V")
-        rows = x.size(1)
+        kv = x
+        query_angles = rotary_emb
+        if self.context is not None:
+            history, index, selected = self.context
+            if selected is None:
+                history.capture(index, x)
+            else:
+                kv = history.restore(index, x, selected)
+                if rotary_emb is not None:
+                    query_angles = tuple(a.index_select(0, selected) for a in rotary_emb)
+                if attention_mask is not None and attention_mask.size(-2) != 1:
+                    attention_mask = attention_mask.index_select(-2, selected)
+        rows = kv.size(1)
         chunk = self.chunk or rows
         shape = (1, rows, attn.heads, attn.head_dim)
         spans = [(0, rows)]
@@ -92,9 +105,9 @@ class ChunkedAttention:
                             and self.fast_stats is not None
                             and isinstance(linear, PackedLinear)
                         ):
-                            linear.project_into(x[:, i:j], dest[:, i:j].flatten(2))
+                            linear.project_into(kv[:, i:j], dest[:, i:j].flatten(2))
                             continue
-                        part = linear(x[:, i:j]).view(1, j - i, attn.heads, attn.head_dim)
+                        part = linear(kv[:, i:j]).view(1, j - i, attn.heads, attn.head_dim)
                         if dest is key:
                             self.normalize(part, attn.norm_k, rotary_emb, i, j, dest[:, i:j])
                         else:
@@ -105,12 +118,14 @@ class ChunkedAttention:
             self.cache[1].copy_(value[:, a:b])
 
         # Chunk only the query axis for SDPA. Each query still sees every key.
+        del kv
+        rows = x.size(1)
         result = x.new_empty((1, rows, attn.inner_dim))
         with _projection(attn.to_q):
             for i in range(0, rows, chunk):
                 j = min(rows, i + chunk)
                 q = attn.to_q(x[:, i:j]).view(1, j - i, attn.heads, attn.head_dim)
-                q = self.normalize(q, attn.norm_q, rotary_emb, i, j)
+                q = self.normalize(q, attn.norm_q, query_angles, i, j)
                 mask = attention_mask
                 if mask is not None and mask.size(-2) != 1:
                     mask = mask[..., i:j, :]
@@ -204,7 +219,7 @@ def configure_attention(blocks, state, opts, device, stats, plan):
         stats["attention"] = "dense-fused-norm-rope" if device.type == "cuda" else "dense"
         fast_stats = stats["fast_attention"] = {}
     for i, block in enumerate(blocks):
-        if opts.fast_attention or opts.qkv_chunk or i < depth:
+        if opts.fast_attention or opts.qkv_chunk or i < depth or opts.token_recompute:
             slot = cache[i] if i < depth else None
             block.attn.set_processor(
                 ChunkedAttention(

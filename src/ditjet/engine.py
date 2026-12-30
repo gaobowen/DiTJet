@@ -159,7 +159,13 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
             module.to(device)
     reuse = prepare_reuse(model, state, opts, stats, scheduler=pipe.scheduler)
     placement = None
-    if opts.qkv_chunk or opts.ref_kv_blocks or opts.joint_kv or opts.fast_attention:
+    if (
+        opts.qkv_chunk
+        or opts.ref_kv_blocks
+        or opts.joint_kv
+        or opts.fast_attention
+        or opts.token_recompute
+    ):
         from .attention import configure_attention
 
         placement = configure_attention(

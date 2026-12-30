@@ -318,6 +318,36 @@ and the decision. `hit_steps` at the top level counts complete hits,
 `partial_steps` lists partial hits and `skipped_calls` counts individual
 block calls saved. See [motion protection tests and scoring](benchmarks/references/README.md#motion-aware-feature-reuse).
 
+### Selective video token recomputation
+
+For original H3 RES 20, add `--token-recompute` to
+`--feature-threshold 0.12 --motion-guard`, or set `token_recompute=True`
+on the guarded Python options. This experimental mode is off by default.
+It trades additional history storage and a small amount of trajectory
+drift for fewer query, output projection and FFN rows.
+
+When local motion or upstream drift blocks reuse, each layer in the
+group updates all prompt, reference and audio rows plus a subset of the
+generated video. The subset combines the motion peaks and their immediate
+spatial and temporal neighbours with the top 1% of video rows by relative
+feature change. It preserves row positions for RoPE and modulation.
+Every query attends to the full sequence. Inactive video keys and values
+come from the preceding full pass's per-layer attention inputs, and these
+video rows receive the previous group residual. This is approximate.
+Global vetoes, selections over one third of the video and unavailable
+history keep the full group update. No benchmark boxes enter inference.
+
+The history uses BF16 on the GPU when placement allows it. Under memory
+pressure it uses pinned host memory up to the smaller of 3 GiB and 25%
+of available host RAM. A fixed one-sequence GPU staging buffer is
+allocated before planning resident layers and KV, and its size is
+reported as `staging_bytes`. Host storage adds PCIe traffic even when
+the guard rarely calls for a local update. Consult `features.tokens` for
+storage, bytes, transfers, partial layer calls and saved query rows.
+Each partial decision records the video and total query row counts.
+Layer call counts include these updates. See the
+[matched measurements](benchmarks/references/README.md#selective-token-recomputation).
+
 ### Sol INT8 video decoding
 
 Select `--video-decoder sol-int8` independently of the denoiser. The
