@@ -341,6 +341,82 @@ python benchmarks/quality.py outputs/eager.mp4 outputs/cached.mp4 \
   --reference-image subject.png --output outputs/quality-ref2va.json
 ```
 
+### Short-clip R2V comparison
+
+`benchmarks/r2v.py` runs four recipes inside DiTJet. All use the same H3
+BF16 text encoder, original video and audio VAEs, reference preprocessing,
+prompt and output size. The [MiniMax H3 template](https://github.com/Comfy-Org/workflow_templates/blob/0b7d926a3ea5e40a26e930dae06813d79c572b45/templates/video_minimax_h3_r2v.json)
+and [FastH3 OmniRef template](https://github.com/Comfy-Org/workflow_templates/blob/0b7d926a3ea5e40a26e930dae06813d79c572b45/templates/video_fasth3_ominiref_r2v.json)
+identify the denoisers and sampling settings. Their quantized text and video
+VAE variants, optional enhancements and UI runtime are outside this test.
+DiTJet never imports ComfyUI or executes workflow nodes.
+
+| Recipe | Denoiser | Sampling |
+| --- | --- | --- |
+| `ditjet` | Original H3 with DiTJet INT8 cache | 49 Euler passes |
+| `r2v` | Same cache, sampling-only control | 20 RES multistep passes |
+| `h3-r2v` | [MiniMax H3 Ref2VA](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/diffusion_models), pruned INT8 ConvRot | 20 RES multistep passes |
+| `omniref` | [FastH3 OmniRef](https://huggingface.co/FastVideo/FastH3-Omni-Comfy), pruned INT8 ConvRot | 8 Euler passes with 4 PDD heads each |
+
+The ConvRot adapter reads only the two pinned Safetensors files. It reuses
+DiTJet's INT8 kernels and weight streaming. The OmniRef test uses dense
+attention and rejects sequences of 12,288 packed tokens or more. The
+benchmark targets short clips and does not evaluate long-video sparsity.
+
+Use a single visible GPU, the original Ref2VA checkpoint and the quality
+models above. Set `reference` to the conditioning image. Use fresh output
+names for every run.
+
+```bash
+hf download Comfy-Org/MiniMax-H3 \
+  diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --revision 7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e --local-dir models/h3-comparison
+hf download FastVideo/FastH3-Omni-Comfy \
+  diffusion_models/fasth3_omniref_8step_pruned_int8_convrot.safetensors \
+  --revision 82eff2a6eee6c962846879f4bab52610a4df24d3 --local-dir models/h3-comparison
+ditjet prequantize --workflow ref2va --int8-cache .ditjet/int8-cache
+reference=subject.png
+mkdir -p outputs
+for recipe in ditjet r2v h3-r2v omniref; do
+  python benchmarks/r2v.py --recipe "$recipe" --reference "$reference" --seed 42 \
+    --allocator-mib 6528 --vram-mib 6528 --output "outputs/${recipe}-42.mp4"
+done
+python benchmarks/quality.py outputs/{ditjet,r2v,h3-r2v,omniref}-42.mp4 \
+  --reference-image "$reference" --output outputs/scores-42.json
+```
+
+For the uncapped run on a 40 GB A100, drop `--allocator-mib` and set
+`--vram-mib 40960`. The profiler records the actual denoiser in
+`weight_format` and `assets`. For prepacked ConvRot weights, the internal
+`options.quantization` stays at `bf16` to skip a second round of packing.
+
+#### A100 PCIe 40 GB measurements
+
+Each 7 GiB row averages seeds 42, 43 and 44. Each uncapped row uses seed 42
+only. The input was the same fox reference and prompt as in the cache test,
+at 512 × 288 and 124 frames. All four seed-42 outputs matched their own MP4
+SHA-256 across memory budgets. Peak device memory is the largest 500 ms
+sample across runs. All low-memory runs used a 6528 MiB allocator cap.
+
+| Target | Recipe | Generation (s) | With extra SHA-256 (s) | Denoiser swaps (GiB) | Peak (MiB) | MUSIQ | DINOv2 cosine |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 GiB | `ditjet` | 136.70 | 136.70 | 686.31 | 6975 | 61.72 | 0.9543 |
+| 7 GiB | `r2v` | 75.53 | 75.53 | 280.12 | 6971 | 62.47 | 0.9526 |
+| 7 GiB | `h3-r2v` | 66.36 | 115.55 | 280.51 | 6851 | 61.55 | 0.9535 |
+| 7 GiB | `omniref` | 44.42 | 97.23 | 112.20 | 6877 | 66.46 | 0.9508 |
+| Uncapped | `ditjet` | 146.54 | 146.54 | 0 | 39483 | 60.16 | 0.9525 |
+| Uncapped | `r2v` | 85.66 | 85.66 | 0 | 39483 | 60.42 | 0.9500 |
+| Uncapped | `h3-r2v` | 76.38 | 126.91 | 0 | 39483 | 59.20 | 0.9504 |
+| Uncapped | `omniref` | 53.47 | 105.79 | 0 | 39483 | 66.84 | 0.9523 |
+
+Generation includes normal cached H3 verification, model preparation and
+MP4 export. The next column adds the full digest of the separate ConvRot
+file, computed on every launch. Downloads, initial INT8 cache creation,
+interpreter startup and scoring are excluded. For this scene OmniRef had
+the highest mean frame quality and the lowest mean reference similarity.
+The numbers cover one scene and 6,712 packed tokens. They do not establish
+how these recipes perform on other content or on an RTX 3070.
+
 ### INT8 projection measurements
 
 Median GPU time in milliseconds over 20 iterations on an A100 PCIe 40 GB.
