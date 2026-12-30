@@ -132,6 +132,67 @@ outside both model directories. Inspect `stages.verify.denoiser` for
 per-export time, bytes and hits. To rescan the selected files explicitly,
 use `ditjet verify --denoiser fasth3-omniref-r2v`.
 
+### P0 options for H3 RES 20
+
+The four controls below are opt-in. They draw on the
+[reference encoding](https://github.com/MieMieeeee/ComfyUI-Mie-Tela#create-and-reuse-a-refmod)
+and [tuning options](https://github.com/MieMieeeee/ComfyUI-Mie-Tela#performance-and-precision-tuning)
+in Mie-Tela. DiTJet implements them directly in its H3 backend. Use original
+H3 weights and input media. The cache format is private to DiTJet.
+
+```bash
+ditjet generate --sampler res20 --reference image=subject.png \
+  --reference-image-short-edge 512 --vram-mib 6528 --seed 42 \
+  --int8-cache .ditjet/int8-cache --text-quantization int4 \
+  --refmod-cache .ditjet/refmod --qkv-chunk 4096 \
+  --ref-kv-blocks 8 --ref-kv-interval 2 \
+  --prompt "$prompt" --output outputs/p0.mp4 --profile outputs/p0.json
+```
+
+* **RefMod** caches clean, normalized image, video and audio VAE latents per
+  reference before request-specific noise. Reuse the directory across prompts
+  and seeds. Input media is still required for preprocessing and Qwen vision.
+  The key covers the preprocessed content, H3 revision, library versions,
+  tiling and encoder settings. All hits skip loading both VAE encoders.
+  Private entries contain a checksum and safetensors data. Protect these files
+  like the input media. Deleting them discards the cache. `--full-verify`
+  rebuilds requested entries.
+* **QKV chunking** bounds the rows of each projection and attention query
+  batch. Each query sees every key and value. Full K/V and output buffers
+  remain live. Smaller chunks can cost throughput and change rounding.
+  Fix the chunk size for comparisons. Zero uses the original path when KV
+  reuse is also off.
+* **Reference KV** keeps the rotated keys and values of the packed reference
+  rows for the first N DiT layers within a single generation. Text and
+  generated rows are always recomputed. A refresh interval of two alternates
+  writes and reads. A change in reference timestep or the start of refinement
+  forces a refresh. Hidden states can depend on generated rows, so this is an
+  approximation. It costs `2 × blocks × reference rows × attention width ×
+  element bytes` on the GPU and can displace resident weights. Use
+  `--ref-kv-blocks 0` to disable it. Both attention options require separate
+  H3 projections. ConvRot exports are unsupported.
+* **INT4 text** stores two signed weights per byte with a float32 scale per
+  64 input channels. The Qwen language layers use W4A16. The vision encoder,
+  embedding table and DiT keep their own precision. Triton unpacks and scales
+  each matrix before a BF16 linear operation. A PyTorch fallback is available.
+  `--int8-cache` also persists the 51 INT4 language blocks in a separate
+  namespace (13.03 GiB). Without it, every request repacks the weights.
+
+For measurements, use the same four controls with the benchmark harness.
+It takes a plain image path and fixes the reference short edge at 512.
+
+```bash
+python benchmarks/r2v.py --recipe r2v --reference subject.png --allocator-mib 6528 \
+  --refmod-cache .ditjet/refmod --text-quantization int4 --qkv-chunk 4096 \
+  --ref-kv-blocks 8 --ref-kv-interval 2 --output outputs/p0-bench.mp4
+```
+
+Compare two profiles with `python benchmarks/compare.py --p0 before.json after.json`
+and the matching MP4s. This permits differences in text precision and the
+attention controls while checking input hashes, model, prompt, seed, sampler
+and hardware. Inspect `stages.vae_encoder.refmod`, `stages.text_encoder.int4_cache`
+and `stages["denoise.denoise"].reference_kv` for cache behavior.
+
 ### Sol INT8 video decoding
 
 Select `--video-decoder sol-int8` independently of the denoiser. The
@@ -337,6 +398,18 @@ For a 40 GiB A100 test without an allocator cap, omit `--allocator-mib`
 and pass `--vram-mib 40960` on both builds. The planner still accounts for
 free memory and activation headroom.
 
+### Person, market and two-image reference tests
+
+Use `python benchmarks/r2v.py --recipe r2v --case pair --output outputs/pair.mp4`
+for a fixed person-plus-place prompt. Choose `person` or `market` for the
+individual references. Each preset binds its own reference order, prompt
+and seed. Use repeated `--reference` arguments for custom multi-image runs.
+
+The [reference case guide](benchmarks/references/README.md) covers baseline
+and P0 commands, input hashes, the face detector, scene regions and event
+review. Use the matching `--case` in `benchmarks/quality.py` to score the
+references independently with DINOv2. A missing face remains unscored.
+
 ### Frame quality
 
 Run scoring after generation to keep the quality model outside the benchmark
@@ -444,7 +517,7 @@ python benchmarks/quality.py outputs/eager.mp4 outputs/cached.mp4 \
 
 ### Short-clip R2V comparison
 
-`benchmarks/r2v.py` runs four recipes inside DiTJet. All use the same H3
+`benchmarks/r2v.py` runs four recipes inside DiTJet. By default they use the same H3
 BF16 text encoder, original video and audio VAEs, reference preprocessing,
 prompt and output size. The [MiniMax H3 template](https://github.com/Comfy-Org/workflow_templates/blob/0b7d926a3ea5e40a26e930dae06813d79c572b45/templates/video_minimax_h3_r2v.json)
 and [FastH3 OmniRef template](https://github.com/Comfy-Org/workflow_templates/blob/0b7d926a3ea5e40a26e930dae06813d79c572b45/templates/video_fasth3_ominiref_r2v.json)
@@ -529,6 +602,102 @@ python benchmarks/physics.py --group outputs/{omniref,ditjet,r2v}-42.mp4 \
   diagnostics using the model's own conditioner, with no independent human
   calibration. The judge currently verifies the full original Ref2VA
   installation even when assessing an exported model's output.
+
+#### Scoring visible events
+
+Choose the observable events for one prompt before reviewing its videos.
+Use the MP4 digests in the motion report to record inclusive, one-based
+frame ranges in a review file. Use `null` when evidence is absent or unclear.
+Every event requires an explicit entry for each distinct digest.
+
+```json
+{
+  "criteria": {
+    "flight": "All four paws are visibly clear of the water",
+    "spray": "A foot in contact with the water produces local spray"
+  },
+  "evidence": {
+    "<MP4 SHA-256>": {"flight": null, "spray": [72, 84]}
+  }
+}
+```
+
+Run `python benchmarks/events.py outputs/flow.json review.json --output outputs/events.json`
+with the motion report beside its clips. The script verifies the videos and
+frame ranges and counts one point for each confirmed event. This is a
+reviewer-assigned score for that prompt. Compare only runs with the same
+checklist and report motion diagnostics separately.
+
+#### H3 RES 20 with the four P0 controls
+
+The baseline is commit `b8d3fe3`. Both versions ran from separate processes
+on the same A100 PCIe 40 GB. Both used the original H3 DiT with all 50 INT8
+blocks cached. The four options were RefMod, 4096-row QKV chunks, the first
+eight reference KV blocks refreshed every two steps, and INT4 text. Each
+row used one reference image with a 512 px short edge, 512 × 288 output,
+124 frames and 24 fps. The walking seed was 42 and the leap seed was 43.
+The 7 GiB runs used a 6528 MiB placement target and allocator cap. Uncapped
+runs used a 40960 MiB target with no allocator cap. Device peaks are the
+largest 500 ms samples. Each timing is a single run of the generation API,
+including verification and export. The scoring pass ran separately.
+
+| Prompt | Budget | Baseline (s) | Warm P0 (s) | Baseline peak (MiB) | P0 peak (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Walk | 7 GiB | 76.09 | 73.94 | 6971 | 6935 |
+| Walk | Uncapped | 84.75 | 78.94 | 39483 | 20999 |
+| Leap | 7 GiB | 75.12 | 71.71 | 6981 | 6941 |
+| Leap | Uncapped | 85.48 | 79.71 | 39507 | 21153 |
+
+For a given configuration and prompt, both budgets produced identical MP4
+hashes. The first 7 GiB walk with an empty INT4 and RefMod cache took
+134.35 s, including 38.79 s to prepare the 51 text blocks. Its MP4 matched
+the warm P0 run. On the warm walk the reference VAE stage fell from
+1.325 s to 0.010 s and text swap traffic fell from 44.50 to 9.96 GiB.
+The reference KV buffers for 448 rows occupied 98 MiB with 80 hits and
+80 refreshes. One fewer DiT layer fit, increasing denoiser swap traffic
+from 280.12 to 287.31 GiB. With the full card, the text layers fit without
+swapping and the overall device peak moved to the denoiser.
+
+| Prompt | Settings | 7 GiB (s) | MUSIQ | DINOv2 | Events | Residual px/frame | Warp MAE |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Walk | Baseline | 76.09 | 60.42 | 0.95002 | 3/4 | 1.856 | 3.611 |
+| Walk | All four | 73.94 | 61.13 | 0.95014 | 3/4 | 1.806 | 3.675 |
+| Walk | RefMod and chunks | 80.49 | 60.42 | 0.95002 | 3/4 | 1.856 | 3.611 |
+| Walk | All except KV reuse | 72.71 | 60.74 | 0.94883 | 3/4 | 1.847 | 3.667 |
+| Walk | RefMod and INT4 text | 71.48 | 60.74 | 0.94883 | 3/4 | 1.847 | 3.667 |
+| Leap | Baseline | 75.12 | 65.21 | 0.90832 | 1/4 | 0.462 | 2.239 |
+| Leap | All four | 71.71 | 64.79 | 0.87742 | 1/4 | 0.530 | 2.291 |
+| Leap | All except KV reuse | 72.83 | 65.32 | 0.87663 | 1/4 | 0.522 | 2.297 |
+
+RefMod plus chunking matched the walking baseline byte for byte. The two
+lossy options changed the frames. A single short reference gave little
+opportunity to skip projection work. These measurements cannot establish
+a general speed ranking or predict performance on an RTX 3070.
+
+The walking review checked progress relative to the bank, alternating
+forepaw support, water disturbance at contact, and a distinct expanding
+ripple from one footfall. The leap review checked hind-leg takeoff, all
+four paws in the air, a subsequent forepaw-first landing, and local spray.
+Scores count visible events in a single visual review. Both the baseline
+and the full P0 run showed spray without a clear leap. DINOv2 compares
+the whole frame with the reference and includes the background.
+
+
+For an isolated allocation test, use
+`python benchmarks/qkv.py --output outputs/qkv.json`. This uses a synthetic
+INT8 layer with H3 dimensions, BF16 activations and no KV reuse. The extra
+peak measures active allocations above the input and weights, including
+the result. Timings are medians of five runs after warm-up. End-to-end
+memory can instead be dominated by the feed-forward block or text encoder.
+
+| Tokens | Chunk rows | Extra peak (MiB) | Median (ms) | Max absolute output difference |
+| ---: | ---: | ---: | ---: | ---: |
+| 8192 | off | 675.0 | 34.80 | 0 |
+| 8192 | 4096 | 692.0 | 28.51 | 0 |
+| 8192 | 2048 | 551.2 | 29.98 | 0 |
+| 16384 | off | 1350.0 | 77.54 | 0 |
+| 16384 | 4096 | 1028.0 | 79.81 | 0 |
+| 16384 | 2048 | 887.2 | 84.61 | 0 |
 
 #### Comparing Sol, full attention and refinement
 

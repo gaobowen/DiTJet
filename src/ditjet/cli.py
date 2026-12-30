@@ -4,7 +4,16 @@ import sys
 from pathlib import Path
 
 from .checkpoint import EXPORTS, MANIFEST, download, extra_weights, required_files, verify
-from .config import DENOISERS, INT8_KERNELS, MIB, MODES, SAMPLERS, VIDEO_DECODERS, Options
+from .config import (
+    DENOISERS,
+    INT8_KERNELS,
+    MIB,
+    MODES,
+    SAMPLERS,
+    TEXT_MODES,
+    VIDEO_DECODERS,
+    Options,
+)
 from .engine import generate, prequantize
 
 
@@ -86,10 +95,31 @@ def main(argv=None):
         p.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(Options, name))
     p.add_argument("--quantization", choices=MODES, default=Options.quantization, help="DiT layers")
     p.add_argument(
-        "--text-quantization", choices=MODES, default=Options.text_quantization, help="Qwen layers"
+        "--text-quantization",
+        choices=TEXT_MODES,
+        default=Options.text_quantization,
+        help="Qwen layers",
     )
     p.add_argument("--scratch", type=Path, help="File-back quantized layers here to reduce RAM use")
-    p.add_argument("--int8-cache", type=Path, help="Build or reuse persistent INT8 blocks")
+    p.add_argument(
+        "--int8-cache", type=Path, help="Persistent INT8 blocks and optional INT4 text weights"
+    )
+    p.add_argument("--refmod-cache", type=Path, help="Private directory for encoded Ref2VA media")
+    p.add_argument(
+        "--qkv-chunk",
+        type=int,
+        default=0,
+        help="Max rows per Q/K/V projection and query batch (0 disables)",
+    )
+    p.add_argument(
+        "--ref-kv-blocks",
+        type=int,
+        default=0,
+        help="Reuse reference KV in the first N H3 blocks (approximate)",
+    )
+    p.add_argument(
+        "--ref-kv-interval", type=int, default=2, help="Refresh reference KV every N steps"
+    )
     p.add_argument("--int8-kernel", choices=INT8_KERNELS, default=Options.int8_kernel)
     p.add_argument("--no-prefetch", dest="prefetch", action="store_false")
     p.add_argument("--no-adaln-cache", dest="adaln_cache", action="store_false")

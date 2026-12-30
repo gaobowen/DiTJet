@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 
-def settings(report):
+def settings(report, *, p0=False):
     inputs = report.get("input_sha256", [])
     if report["workflow"] != "t2va" and not inputs:
         raise ValueError("Missing conditioning media hashes")
@@ -23,6 +23,13 @@ def settings(report):
     options.setdefault("video_decoder", "h3")
     options.setdefault("refine_steps", 0)
     options.setdefault("refine_sigma", 0.2)
+    options.pop("refmod_cache", None)
+    options.setdefault("qkv_chunk", 0)
+    options.setdefault("ref_kv_blocks", 0)
+    options.setdefault("ref_kv_interval", 2)
+    if p0:
+        for key in ("qkv_chunk", "ref_kv_blocks", "ref_kv_interval", "text_quantization"):
+            options.pop(key, None)
     options.pop("fused_rope", None)
     options.setdefault("sampler", "res20" if recipe == "r2v" else "euler")
     export = report.get("denoiser_weights")
@@ -49,6 +56,9 @@ def settings(report):
 def summarize(path, report):
     stages = report["stages"]
     denoise = stages["denoise.denoise"]
+    text = stages.get("text_encoder", {})
+    encoder = stages.get("vae_encoder", {})
+    opts = report["options"]
     verify = stages["verify"]
     total = report.get("with_extra_sha256_s", report["elapsed_s"])
     verify_s = verify["seconds"]
@@ -68,6 +78,16 @@ def summarize(path, report):
         "prepare_s": denoise.get("prepare_seconds"),
         "int8_kernel": report["options"].get("int8_kernel", "torch"),
         "attention": denoise.get("attention", "dense"),
+        "qkv_chunk": opts.get("qkv_chunk", 0),
+        "ref_kv_blocks": opts.get("ref_kv_blocks", 0),
+        "ref_kv_interval": opts.get("ref_kv_interval", 2),
+        "reference_kv": denoise.get("reference_kv"),
+        "refmod": encoder.get("refmod"),
+        "vae_encoder_s": encoder.get("seconds"),
+        "text_quantization": opts.get("text_quantization", "bf16"),
+        "text_int4_cache": text.get("int4_cache"),
+        "text_encoder_s": text.get("seconds"),
+        "text_swap_h2d_gib": text.get("swap_h2d_bytes", 0) / 2**30,
         "verify_s": verify_s,
         "denoise_s": denoise["seconds"],
         "swap_h2d_gib": sum(layer["h2d_bytes"] for layer in layers) / 2**30,
@@ -92,10 +112,10 @@ def summarize(path, report):
     return result
 
 
-def compare(paths):
+def compare(paths, *, p0=False):
     reports = [json.loads(p.read_text()) for p in paths]
-    common = settings(reports[0])
-    if any(settings(r) != common for r in reports[1:]):
+    common = settings(reports[0], p0=p0)
+    if any(settings(r, p0=p0) != common for r in reports[1:]):
         raise ValueError("Model, hardware, prompt or inference settings differ")
     runs = [summarize(p, r) for p, r in zip(paths, reports)]
     for run in runs[1:]:
@@ -103,6 +123,9 @@ def compare(paths):
             key: 100 * (1 - run[key] / runs[0][key])
             for key in (
                 "verify_s",
+                "text_encoder_s",
+                "text_swap_h2d_gib",
+                "vae_encoder_s",
                 "prepare_s",
                 "denoise_s",
                 "swap_h2d_gib",
@@ -123,5 +146,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidates", nargs="+", type=Path)
+    parser.add_argument(
+        "--p0",
+        action="store_true",
+        help="Allow differences in text precision, QKV chunks and reference KV settings",
+    )
     args = parser.parse_args()
-    print(json.dumps(compare([args.baseline, *args.candidates]), indent=2))
+    print(json.dumps(compare([args.baseline, *args.candidates], p0=args.p0), indent=2))

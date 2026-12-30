@@ -1,0 +1,35 @@
+{
+  "person": {
+    "seed": 45,
+    "images": ["person.png"],
+    "prompt": "A single continuous real-time medium shot of the same adult woman as <Picture 1>, seated at the cafe table. Preserve her face, black bob, ivory hair clip, teal sweater and orange jacket. With her right hand she grasps the yellow mug by its handle, lifts it to her lips, takes a sip, then sets it down upright on the table. The camera remains still with both hands visible. Quiet room tone and a soft ceramic clink.",
+    "events": {
+      "grasp": "Hand closes on the mug handle",
+      "lift": "Mug base clears the table while the hand holds it",
+      "sip": "Rim contacts lips with a visible tilt",
+      "return": "Mug returns upright and rests on the table"
+    }
+  },
+  "market": {
+    "seed": 46,
+    "images": ["market.png"],
+    "prompt": "A locked-off wide shot of the rainy market lane in <Picture 1>. The man in blue pedals away from the camera toward the stone arch. His bicycle shrinks in perspective as he passes the walkers carrying yellow and gray umbrellas. Pedestrians keep walking and the cyclist briefly overlaps a walker before they separate. Wet cobblestones reflect their movement. The fruit stall on the left and the flower stall on the right stay fixed. Real time, one continuous take. Street ambience and bicycle tire sounds.",
+    "events": {
+      "pedal": "At least one visible alternating pedal cycle",
+      "depth": "Bicycle moves away and becomes smaller",
+      "walk": "An umbrella carrier moves with alternating steps",
+      "occlusion": "Cyclist overlaps a walker then emerges separately"
+    }
+  },
+  "pair": {
+    "seed": 47,
+    "images": ["person.png", "market.png"],
+    "prompt": "A single continuous live-action shot. Place the woman from <Picture 1> in the outdoor market of <Picture 2>. The same woman with black bob, ivory clip, orange jacket and teal sweater walks towards the camera in the center foreground. She turns her head toward the oranges on the left, then looks back at the camera. Behind her the cyclist in blue rides away toward the stone arch, briefly disappearing behind her and then reappearing. Red lanterns and the flower stall stay in place. Eye-level static camera, medium shot, real time. Soft footsteps and street ambience.",
+    "events": {
+      "approach": "Woman advances toward the camera",
+      "turn": "Head turns toward fruit stall on viewer's left",
+      "return": "Attention returns to camera after turning",
+      "occlusion": "Cyclist passes behind woman then reappears"
+    }
+  }
+}

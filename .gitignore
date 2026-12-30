@@ -227,3 +227,6 @@ __marimo__/
 /outputs/
 /.ditjet/
 *.safetensors
+
+# Derived reference encodings
+*.refmod

@@ -240,3 +240,43 @@ def test_same_size_refinement(small, tmp_path):
         Options(denoiser="fasth3-omniref-r2v", refine_steps=1)
     with pytest.raises(ValueError, match="sigma"):
         Options(refine_steps=3, refine_sigma=1.1)
+
+
+@torch.inference_mode()
+def test_p0_pipeline_reuses_clean_latents(small, tmp_path):
+    from PIL import Image
+
+    torch.set_num_threads(2)
+    file = tmp_path / "input.png"
+    Image.new("RGB", (64, 64), (22, 44, 33)).save(file)
+
+    def run(seed):
+        opts = Options(
+            width=64,
+            height=64,
+            steps=4,
+            reference_image_short_edge=64,
+            refmod_cache=tmp_path / "ref",
+            qkv_chunk=128,
+            ref_kv_blocks=2,
+            seed=seed,
+            text_quantization="int4",
+            int8_cache=tmp_path / "packed",
+        )
+        pipe = build_pipeline(small, "ref2va", torch.device("cpu"))
+        state = _state("xxx", opts, references=[f"image={file}"])
+        report = {}
+        _run(pipe, state, "ref2va", lambda k: load_module(small / k), opts, report)
+        assert report["denoise.denoise"]["reference_kv"]["hits"] == 2
+        return report["vae_encoder"]["refmod"], state
+
+    counts, a = run(1)
+    assert counts["built"] == 1
+    counts, b = run(1)
+    assert counts["hits"] == 1 and torch.equal(a.latents, b.latents)
+    assert run(2)[0]["hits"] == 1
+    path = next((tmp_path / "ref").rglob("*.refmod"))
+    path.write_bytes(b"broken")
+    assert run(2)[0]["built"] == 1
+    Image.new("RGB", (64, 64), (88, 33, 99)).save(file)
+    assert run(1)[0]["built"] == 1

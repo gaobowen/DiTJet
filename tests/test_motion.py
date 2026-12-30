@@ -66,3 +66,27 @@ def test_controls_reject_position_biased_vote(motion):
     }
     assert results["contact"]["all_passed"]
     assert not check_controls([])["contact"]["all_passed"]
+
+
+def test_reviewed_events_require_explicit_evidence(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "benchmarks"))
+    from events import score
+
+    flow = {
+        "files": [{"file": "test.mp4", "sha256": "abc"}],
+        "by_sha256": {"abc": {"speed_px": {"values": [1, 2]}}},
+        "fps": 24,
+    }
+    frames = {"jump": None, "splash": [1, 3]}
+    reviews = {"criteria": {"jump": "Airborne", "splash": "Spray"}, "evidence": {"abc": frames}}
+    (item,) = score(flow, reviews)["runs"]
+    assert (item["points"], item["possible"]) == (1, 2)
+    for span in ([0, 1], [1, 4], [2, 1], [1.0, 3], True):
+        frames["jump"] = span
+        with pytest.raises(ValueError, match="frame range"):
+            score(flow, reviews)
+    del frames["jump"]
+    with pytest.raises(ValueError, match="Review every event"):
+        score(flow, reviews)

@@ -1,4 +1,4 @@
-"""Per-block, mmap-backed INT8 data derived from verified H3 checkpoints."""
+"""Per-block, mmap-backed INT8 and INT4 data derived from verified H3 checkpoints."""
 
 import hashlib
 import json
@@ -15,13 +15,13 @@ from safetensors import SafetensorError
 from safetensors.torch import load_file, save_file
 
 from .checkpoint import MANIFEST
-from .quant import PackedLinear, linear_layers
+from .quant import INT4_GROUP, PackedLinear, linear_layers
 
 
 def _stamp(path):
     s = path.lstat()
     if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
-        raise ValueError(f"Unsafe INT8 cache file: {path}")
+        raise ValueError(f"Unsafe block cache file: {path}")
     return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
 
 
@@ -32,21 +32,25 @@ def _checksum(path):
         return zlib.crc32(data)
 
 
-class Int8Cache:
+class BlockCache:
     """Each component and source revision gets an independent cache namespace."""
 
-    def __init__(self, directory, component, *, rebuild=False):
+    def __init__(self, directory, component, *, mode="int8", rebuild=False):
         if component not in ("transformer", "transformer_ref", "text_encoder"):
-            raise ValueError(f"Unknown INT8 component: {component}")
+            raise ValueError(f"Unknown cache component: {component}")
         source = {k: v for k, v in MANIFEST["files"].items() if k.startswith(component + "/")}
         # Bump the schema if rounding, packing, or module traversal changes.
-        schema = ["int8-row-v1", MANIFEST["revision"], component, source, str(torch.__version__)]
+        if mode not in ("int8", "int4") or (mode == "int4" and component != "text_encoder"):
+            raise ValueError("Unsupported block cache format")
+        self.mode = mode
+        fmt = "int8-row-v1" if mode == "int8" else f"int4-group{INT4_GROUP}-v1"
+        schema = [fmt, MANIFEST["revision"], component, source, str(torch.__version__)]
         self.key = hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
         self.root = Path(directory) / f"{component}-{self.key}"
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         s = self.root.lstat()
         if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
-            raise ValueError(f"Use a private, user-owned INT8 cache directory: {self.root}")
+            raise ValueError(f"Use a private, user-owned block cache directory: {self.root}")
         self.rebuild = rebuild
         self.stats = {"hits": 0, "built": 0, "file_bytes": 0}
 
@@ -64,9 +68,12 @@ class Int8Cache:
         for name, _, _, layer in linear_layers(block):
             shape = (layer.out_features, layer.in_features)
             packed, scale = weights[name + ".packed"], weights[name + ".scale"]
-            if packed.shape != shape or packed.dtype != torch.int8:
+            groups = (shape[1] + INT4_GROUP - 1) // INT4_GROUP if self.mode == "int4" else 1
+            width = groups * INT4_GROUP // 2 if self.mode == "int4" else shape[1]
+            dtype = torch.uint8 if self.mode == "int4" else torch.int8
+            if packed.shape != (shape[0], width) or packed.dtype != dtype:
                 return None
-            if scale.shape != (shape[0], 1) or scale.dtype != torch.float32:
+            if scale.shape != (shape[0], groups) or scale.dtype != torch.float32:
                 return None
             count += 2
         if count != len(weights) or _stamp(path) != stamp:
@@ -97,7 +104,7 @@ class Int8Cache:
         path = self.root / f"{i:04d}.safetensors"
         data = {}
         for name, layer in block.named_modules():
-            if isinstance(layer, PackedLinear) and layer.mode == "int8":
+            if isinstance(layer, PackedLinear) and layer.mode == self.mode:
                 data[name + ".packed"] = layer.packed
                 data[name + ".scale"] = layer.scale
         # A crash between the two atomic replacements gives a cache miss.

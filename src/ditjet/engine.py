@@ -13,7 +13,7 @@ from .config import FASTH3, Options
 def _prepare_blocks(blocks, mode, device, scratch, component, opts, stats):
     from safetensors.torch import load_file, save_file
 
-    from .int8_cache import Int8Cache
+    from .int8_cache import BlockCache
     from .quant import PackedLinear, quantize
 
     if mode == "bf16":
@@ -21,11 +21,11 @@ def _prepare_blocks(blocks, mode, device, scratch, component, opts, stats):
     start = time.perf_counter()
     cache = None
     counters = {}
-    if mode == "int8":
-        stats["int8_calls"] = counters
+    if mode in ("int8", "int4"):
+        stats[mode + "_calls"] = counters
         if opts.int8_cache:
-            cache = Int8Cache(opts.int8_cache, component, rebuild=opts.full_verify)
-            stats["int8_cache"] = cache.stats
+            cache = BlockCache(opts.int8_cache, component, mode=mode, rebuild=opts.full_verify)
+            stats[mode + "_cache"] = cache.stats
     entries = cache.read_blocks(blocks) if cache else [None] * len(blocks)
     for i, (block, cached) in enumerate(zip(blocks, entries, strict=True)):
         quantize(block, mode, device, cached=cached, kernel=opts.int8_kernel, counters=counters)
@@ -119,6 +119,12 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
         layer.ff = ChunkedFF(layer.ff)
         if opts.fused_rope:
             layer.attn.set_processor(FusedRoPEAttention())
+    if opts.qkv_chunk or opts.ref_kv_blocks:
+        from .attention import configure_attention
+
+        configure_attention(
+            blocks, state, opts, device, stats, state.get("row_timestep_plan") + extra
+        )
     stats["attention"] = "dense-fused-rope" if opts.fused_rope else "dense"
     for key, module in model.named_children():
         if key != "transformer_blocks":
@@ -198,6 +204,10 @@ def _run(pipe, state, workflow, load, opts, report):
                             transformer,
                         )
                     gc.collect()
+            elif name == "vae_encoder" and opts.refmod_cache and workflow == "ref2va":
+                from .refmod import encode_references
+
+                encode_references(pipe, block, state, opts, load, stats)
             elif name == "vae_encoder":
                 pipe.vae = load("vae")
                 pipe.vae.enable_tiling(
@@ -308,6 +318,13 @@ def generate(
     opts = options or Options()
     root, output = Path(model_dir).resolve(), Path(output).resolve()
     workflow = "ref2va" if references else "fl2va" if image or last_image else "t2va"
+    if (opts.refmod_cache or opts.ref_kv_blocks) and workflow != "ref2va":
+        raise ValueError("Reference caching requires Ref2VA references")
+    if opts.refmod_cache and any(
+        Path(opts.refmod_cache).resolve().is_relative_to(p)
+        for p in (root, Path(opts.weights_dir).resolve())
+    ):
+        raise ValueError("Choose a RefMod cache outside the model directories")
     export = EXPORTS.get(opts.denoiser)
     if export and workflow != "ref2va":
         raise ValueError("ConvRot denoisers require at least one reference")

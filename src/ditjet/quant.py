@@ -1,8 +1,27 @@
-"""Row-scaled inference-only linear layers. No custom CUDA extension required."""
+"""Row- or group-scaled inference-only linear layers. No custom CUDA extension required."""
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+INT4_GROUP = 64
+
+
+def pack4(w):
+    """Symmetric per-group W4A16. Store the first signed nibble in the low bits."""
+    n, k = w.shape
+    padded = F.pad(w, (0, -k % INT4_GROUP)) if k % INT4_GROUP else w
+    groups = padded.view(n, -1, INT4_GROUP)
+    scale = groups.abs().amax(-1).float().clamp_min_(1e-12).div_(7)
+    q = (groups.float() / scale[..., None]).round_().clamp_(-7, 7).to(torch.uint8).view(n, -1)
+    return (q[:, ::2] & 15) | (q[:, 1::2] << 4), scale
+
+
+def unpack4(packed, scale, width, dtype):
+    n = packed.shape[0]
+    pairs = torch.stack((packed << 4, packed), dim=-1).view(torch.int8) >> 4
+    groups = pairs.reshape(n, -1, INT4_GROUP)
+    return (groups * scale[..., None]).flatten(1)[:, :width].to(dtype)
 
 
 def pack6(q):
@@ -18,6 +37,8 @@ def unpack6(packed):
 
 
 def _compress(w, mode):
+    if mode == "int4":
+        return pack4(w)
     limit = {"int8": 127, "fp8": 448, "w6a8": 31}[mode]
     scale = w.abs().amax(1, keepdim=True).float().clamp_min(1e-12) / limit
     q = (w.float() / scale).clamp_(-limit, limit)
@@ -86,6 +107,23 @@ class PackedLinear(nn.Module):
     def forward(self, x):
         if self.mode == "int8":
             y = self._int8(x)
+        elif self.mode == "int4":
+            weight = None
+            if x.is_cuda and x.dtype == torch.bfloat16 and self.kernel != "torch":
+                try:
+                    from .kernels import expand4
+
+                    weight = expand4(self.packed, self.scale, self.in_features)
+                    self._count("int4_fused")
+                except (ImportError, RuntimeError) as exc:
+                    if self.kernel != "auto" or isinstance(exc, torch.cuda.OutOfMemoryError):
+                        raise
+                    self.kernel = "torch"
+                    self._count("fallback")
+            if weight is None:
+                weight = unpack4(self.packed, self.scale, self.in_features, x.dtype)
+                self._count("int4_torch")
+            y = F.linear(x, weight)
         elif self.mode == "w6a8":
             flat = x.reshape(-1, self.in_features)
             a_scale = flat.abs().amax(-1, keepdim=True).float().clamp_min(1e-12) / 127

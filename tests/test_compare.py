@@ -47,10 +47,18 @@ def test_compare_checks_inputs_counts_refiner_and_decouples_verification(tmp_pat
     assert delta["verify_s"] == 100
     assert delta["swap_h2d_gib"] == delta["swap_h2d_s"] == 50
     assert delta["excluding_verify_s"] == 0
-    report["options"]["seed"] = 43
+    report["options"].update(text_quantization="int4", ref_kv_blocks=8, qkv_chunk=4096)
     paths[1].write_text(json.dumps(report))
     with pytest.raises(ValueError, match="settings differ"):
         compare(paths)
+    result = compare(paths, p0=True)
+    assert result["runs"][1]["text_quantization"] == "int4"
+    assert result["runs"][1]["ref_kv_blocks"] == 8
+    assert "qkv_chunk" not in result["options"]
+    report["options"]["seed"] = 43
+    paths[1].write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="settings differ"):
+        compare(paths, p0=True)
     report["workflow"] = "ref2va"
     paths[0].write_text(json.dumps(report))
     with pytest.raises(ValueError, match="media hashes"):

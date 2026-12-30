@@ -33,8 +33,7 @@ def reference_digest(reference, videos):
 
 
 @torch.inference_mode()
-def reference_scorer(root, reference, device):
-    from PIL import Image
+def dino_encoder(root, device):
     from torchvision.transforms import InterpolationMode
     from torchvision.transforms import functional as tv
     from transformers import Dinov2Model
@@ -46,6 +45,7 @@ def reference_scorer(root, reference, device):
     model = Dinov2Model.from_pretrained(root, local_files_only=True, use_safetensors=True)
     model.to(device).eval()
 
+    @torch.inference_mode()
     def encode(rgb):
         # Use the same 256px short edge and 224px center crop for both inputs.
         resized = tv.resize(rgb, 256, InterpolationMode.BICUBIC, antialias=True)
@@ -54,6 +54,14 @@ def reference_scorer(root, reference, device):
         cls = model(pixel_values=pixels).last_hidden_state[:, 0]
         return torch.nn.functional.normalize(cls, dim=-1)
 
+    return encode
+
+
+def reference_scorer(root, reference, device):
+    from PIL import Image
+    from torchvision.transforms import functional as tv
+
+    encode = dino_encoder(root, device)
     with Image.open(reference) as image:
         target = encode(tv.pil_to_tensor(image.convert("RGB"))[None].to(device))
 
@@ -115,16 +123,17 @@ def summarize(path, scores, similarities, errors, reference=None):
 
 
 @torch.inference_mode()
-def score(paths, model, device, batch_size, ssim, reference=None):
+def score(paths, model, device, batch_size, ssim, reference=None, regions=None):
     measurements = [([], [], [], []) for _ in paths]
+    regional = [{} for _ in paths]
     with ExitStack() as stack:
         clips = [stack.enter_context(av.open(str(path))) for path in paths]
         readers = [batches(clip, batch_size, device) for clip in clips]
         for batch in zip(*readers, strict=True):
             timestamps, ref = batch[0]
             baseline = ref.float().div_(255)
-            for (times, pixels), (scores, similarities, errors, cosines) in zip(
-                batch, measurements
+            for (times, pixels), (scores, similarities, errors, cosines), series in zip(
+                batch, measurements, regional, strict=True
             ):
                 if times != timestamps or ref.shape != pixels.shape:
                     raise ValueError("Frame timestamps or dimensions differ")
@@ -134,10 +143,26 @@ def score(paths, model, device, batch_size, ssim, reference=None):
                 errors.extend((pixels.short() - ref.short()).abs().amax((1, 2, 3)).tolist())
                 if reference is not None:
                     cosines.extend(reference(pixels).tolist())
-    return [summarize(path, *data) for path, data in zip(paths, measurements)]
+                if regions is not None:
+                    for name, values in regions(pixels).items():
+                        series.setdefault(name, []).extend(values)
+    runs = [summarize(path, *data) for path, data in zip(paths, measurements, strict=True)]
+    if regions is not None:
+        from regions import summary
+
+        for run, series in zip(runs, regional, strict=True):
+            if any(len(values) != run["frames"] for values in series.values()):
+                raise ValueError("Region measurement count differs from frame count")
+            if "face_boxes" in series:
+                run["face_boxes"] = series.pop("face_boxes")
+            run["reference_scores"] = {k: summary(v) for k, v in series.items()}
+    return runs
 
 
 def main():
+    from reference_cases import CASES, check_profile, images
+    from regions import YUNET, RegionScorer, shared_faces
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidates", nargs="+", type=Path)
@@ -145,7 +170,10 @@ def main():
         "--weights", type=Path, default=Path("models/quality/musiq_koniq_ckpt-e95806b9.pth")
     )
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--reference-image", type=Path)
+    reference = parser.add_mutually_exclusive_group()
+    reference.add_argument("--reference-image", type=Path)
+    reference.add_argument("--case", choices=CASES)
+    parser.add_argument("--yunet", type=Path, default=Path("models/quality") / YUNET)
     parser.add_argument("--dino-dir", type=Path, default=Path("models/quality/dinov2-base"))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -157,14 +185,21 @@ def main():
     from pyiqa.archs.ssim_arch import ssim
     from pyiqa.version import __version__
 
-    paths = [args.baseline, *args.candidates]
-    digest = reference_digest(args.reference_image, paths) if args.reference_image else None
     device = torch.device("cuda", 0)
+    paths = [args.baseline, *args.candidates]
+    regions = None
+    if args.case:
+        for path in paths:
+            check_profile(args.case, json.loads(path.with_suffix(".json").read_text()))
+        regions = RegionScorer(
+            images(args.case), dino_encoder(args.dino_dir, device), device, args.yunet
+        )
+    digest = reference_digest(args.reference_image, paths) if args.reference_image else None
     model = load_model(args.weights, device)
     scorer = None
     if args.reference_image:
         scorer = reference_scorer(args.dino_dir, args.reference_image, device)
-    runs = score(paths, model, device, args.batch_size, ssim, scorer)
+    runs = score(paths, model, device, args.batch_size, ssim, scorer, regions)
     result = {
         "model": "MUSIQ KonIQ-10k",
         "sha256": MUSIQ_SHA256,
@@ -180,11 +215,31 @@ def main():
             "encoder": "facebook/dinov2-base",
             "revision": DINO_REVISION,
         }
+    if regions is not None:
+        result["case"] = args.case
+        result["references"] = {
+            **regions.meta,
+            "encoder": "facebook/dinov2-base",
+            "revision": DINO_REVISION,
+        }
+        if "face" in regions.meta:
+            result["shared_faces"] = shared_faces(runs)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x") as out:
         json.dump(result, out, indent=2, allow_nan=False)
         out.write("\n")
     for run in runs:
+        if regions is not None:
+            print(
+                run["file"],
+                "MUSIQ",
+                run["musiq_mean"],
+                {
+                    name: (stats["mean"], stats["observed"])
+                    for name, stats in run["reference_scores"].items()
+                },
+            )
+            continue
         print(
             {k: v for k, v in run.items() if k not in ("musiq_per_frame", "reference_cosine")},
             "reference cosine",

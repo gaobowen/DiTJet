@@ -3,6 +3,7 @@ from pathlib import Path
 
 MIB = 1024**2
 MODES = ("int8", "fp8", "w6a8", "bf16")
+TEXT_MODES = (*MODES, "int4")
 INT8_KERNELS = ("auto", "torch", "fused", "gemm")
 FASTH3 = "fasth3-omniref-r2v"
 DENOISERS = ("h3", FASTH3, "h3-convrot")
@@ -36,6 +37,10 @@ class Options:
     fused_rope: bool = False
     refine_steps: int = 0
     refine_sigma: float = 0.2
+    refmod_cache: Path | None = None
+    qkv_chunk: int = 0
+    ref_kv_blocks: int = 0
+    ref_kv_interval: int = 2
 
     def __post_init__(self):
         if self.video_decoder not in VIDEO_DECODERS:
@@ -66,8 +71,16 @@ class Options:
             raise ValueError(f"int8_kernel must be one of {INT8_KERNELS}")
         if self.quantization not in MODES:
             raise ValueError(f"quantization must be one of {MODES}")
-        if self.text_quantization not in MODES:
-            raise ValueError(f"text_quantization must be one of {MODES}")
+        if self.text_quantization not in TEXT_MODES:
+            raise ValueError(f"text_quantization must be one of {TEXT_MODES}")
+        if self.qkv_chunk < 0 or self.ref_kv_blocks < 0 or self.ref_kv_interval < 2:
+            raise ValueError(
+                "Require nonnegative qkv_chunk and ref_kv_blocks, ref_kv_interval >= 2"
+            )
+        if (self.qkv_chunk or self.ref_kv_blocks) and self.denoiser != "h3":
+            raise ValueError(
+                "Chunking and reference KV reuse require separate H3 Q/K/V projections"
+            )
         if any(d < 32 or d % 32 for d in (self.width, self.height)):
             raise ValueError("width and height must be positive multiples of 32")
         if not 1 / 4 <= self.width / self.height <= 4:

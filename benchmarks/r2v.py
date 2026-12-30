@@ -9,9 +9,10 @@ from pathlib import Path
 
 import torch
 from e2e import PROMPT, check_media
+from reference_cases import CASES, images
 
 from ditjet import Options, generate
-from ditjet.config import FASTH3, VIDEO_DECODERS
+from ditjet.config import FASTH3, TEXT_MODES, VIDEO_DECODERS
 
 PRESETS = {
     "ditjet": ("h3", "euler"),
@@ -55,6 +56,11 @@ def run(args):
         reference_image_short_edge=512,
         int8_cache=args.int8_cache if denoiser == "h3" else None,
         full_verify=args.full_verify,
+        text_quantization=args.text_quantization,
+        refmod_cache=args.refmod_cache,
+        qkv_chunk=args.qkv_chunk,
+        ref_kv_blocks=args.ref_kv_blocks,
+        ref_kv_interval=args.ref_kv_interval,
     )
     hardware = {
         "device": props.name,
@@ -63,13 +69,17 @@ def run(args):
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,
     }
-    inputs = [{"kind": "image", "sha256": digest(args.reference)}]
+    inputs = [{"kind": "image", "sha256": digest(path)} for path in args.reference]
     print(recipe, hardware, inputs, flush=True)
     # The original comparison imports the model classes before timing.
     importlib.import_module("ditjet.models")
     start = time.perf_counter()
     report = generate(
-        args.model_dir, args.prompt, out, references=[f"image={args.reference}"], options=opts
+        args.model_dir,
+        args.prompt,
+        out,
+        references=[f"image={path}" for path in args.reference],
+        options=opts,
     )
     elapsed = time.perf_counter() - start
     stages = report["stages"]
@@ -93,16 +103,30 @@ def run(args):
     print(recipe, report["elapsed_s"], report["media"])
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--recipe", choices=PRESETS, required=True)
+    parser.add_argument(
+        "--text-quantization", choices=TEXT_MODES, default=Options.text_quantization
+    )
+    parser.add_argument("--refmod-cache", type=Path)
+    parser.add_argument("--qkv-chunk", type=int, default=0)
+    parser.add_argument("--ref-kv-blocks", type=int, default=0)
+    parser.add_argument("--ref-kv-interval", type=int, default=2)
     parser.add_argument("--video-decoder", choices=VIDEO_DECODERS, default="h3")
     parser.add_argument("--fused-rope", action="store_true")
     parser.add_argument("--refine-steps", type=int, default=Options.refine_steps)
     parser.add_argument("--refine-sigma", type=float, default=Options.refine_sigma)
     parser.add_argument("--model-dir", type=Path, default=Path("models/MiniMax-H3"))
-    parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--prompt", default=PROMPT)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--case", choices=CASES, help="Use a fixed image set, prompt and seed")
+    source.add_argument(
+        "--reference",
+        type=Path,
+        action="append",
+        help="Repeat in the same order as the picture labels in the prompt",
+    )
+    parser.add_argument("--prompt")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--weights", type=Path, default=Path("models/h3-comparison"))
     parser.add_argument("--int8-cache", type=Path, default=Path(".ditjet/int8-cache"))
@@ -110,5 +134,20 @@ if __name__ == "__main__":
     parser.add_argument("--vram-mib", type=int, default=6528)
     parser.add_argument("--reserve-mib", type=int, default=1536)
     parser.add_argument("--full-verify", action="store_true")
-    parser.add_argument("--seed", type=int, default=42)
-    run(parser.parse_args())
+    parser.add_argument("--seed", type=int)
+    args = parser.parse_args(argv)
+    if args.case:
+        if args.prompt is not None or args.seed is not None:
+            parser.error("Use --reference for a custom prompt or seed")
+        case = CASES[args.case]
+        args.reference = images(args.case)
+        args.prompt = case["prompt"]
+        args.seed = case["seed"]
+    else:
+        args.prompt = PROMPT if args.prompt is None else args.prompt
+        args.seed = 42 if args.seed is None else args.seed
+    return args
+
+
+if __name__ == "__main__":
+    run(parse_args())

@@ -1,0 +1,169 @@
+"""Chunked dense attention and optional request-local reference K/V snapshots."""
+
+from contextlib import contextmanager
+
+import torch
+from diffusers.models.transformers.transformer_minimax_h3 import _apply_rotary_emb
+from torch.nn import functional as F
+
+from .config import MIB
+from .quant import PackedLinear
+
+
+@contextmanager
+def _projection(layer):
+    # Each dequantized matrix must expire before its block's swap slot is released.
+    if not isinstance(layer, PackedLinear) or layer.mode != "int8":
+        yield
+        return
+    try:
+        layer.reuse = True
+        yield
+    finally:
+        layer.expanded = None
+        layer.reuse = False
+
+
+class ChunkedAttention:
+    def __init__(self, chunk, fused=False, *, start=0, cache=None, refresh=(), stats=None):
+        self.chunk = chunk
+        self.fused = fused
+        self.start = start
+        self.cache = cache
+        self.refresh = refresh
+        self.stats = stats
+        self.step = 0
+
+    def rotate(self, x, angles, i, j):
+        if angles is None:
+            return x
+        cos, sin = angles
+        if self.fused:
+            from .kernels import rope_pair
+
+            return rope_pair(x, None, cos[i:j], sin[i:j])[0]
+        return _apply_rotary_emb(x, cos[i:j], sin[i:j])
+
+    def __call__(self, attn, hidden_states, rotary_emb=None, attention_mask=None):
+        x = hidden_states
+        if x.shape[0] != 1 or attn.fused_projections:
+            raise ValueError("Expected one packed H3 sequence with separate Q/K/V")
+        rows = x.size(1)
+        chunk = self.chunk or rows
+        shape = (1, rows, attn.heads, attn.head_dim)
+        spans = [(0, rows)]
+        key = x.new_empty(shape)
+        value = torch.empty_like(key)
+        if self.cache is not None:
+            a = self.start
+            b = a + self.cache.size(2)
+            refresh = self.refresh[self.step]
+            self.step += 1
+            self.stats["refreshes" if refresh else "hits"] += 1
+            if not refresh:
+                key[:, a:b].copy_(self.cache[0])
+                value[:, a:b].copy_(self.cache[1])
+                spans = [(0, a), (b, rows)]
+
+        for dest, linear in ((key, attn.to_k), (value, attn.to_v)):
+            with _projection(linear):
+                for lo, hi in spans:
+                    for i in range(lo, hi, chunk):
+                        j = min(i + chunk, hi)
+                        part = linear(x[:, i:j]).view(1, j - i, attn.heads, attn.head_dim)
+                        if dest is key:
+                            part = self.rotate(attn.norm_k(part), rotary_emb, i, j)
+                        dest[:, i:j].copy_(part)
+                        del part
+        if self.cache is not None and refresh:
+            self.cache[0].copy_(key[:, a:b])
+            self.cache[1].copy_(value[:, a:b])
+
+        # Chunk only the query axis for SDPA. Each query still sees every key.
+        result = x.new_empty((1, rows, attn.inner_dim))
+        with _projection(attn.to_q):
+            for i in range(0, rows, chunk):
+                j = min(rows, i + chunk)
+                q = attn.to_q(x[:, i:j]).view(1, j - i, attn.heads, attn.head_dim)
+                q = self.rotate(attn.norm_q(q), rotary_emb, i, j)
+                mask = attention_mask
+                if mask is not None and mask.size(-2) != 1:
+                    mask = mask[..., i:j, :]
+                y = F.scaled_dot_product_attention(
+                    q.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), attn_mask=mask
+                )
+                result[:, i:j].copy_(y.transpose(1, 2).flatten(2))
+                del q, y
+        del key, value, dest
+        return attn.to_out[1](attn.to_out[0](result))
+
+
+def reference_span(state):
+    """Exclude text, including its vision pads, and all generated rows."""
+    start = state.get("text_indices").numel()
+    ids = torch.cat(
+        [
+            state.get(kind + "_indices")[: state.get("num_condition_" + kind + "_rows", 0)]
+            for kind in ("video", "audio")
+        ]
+    ).cpu()
+    if not ids.numel() or not torch.equal(ids.sort().values, torch.arange(start, start + len(ids))):
+        raise ValueError("Expected contiguous H3 reference rows after the text")
+    return start, len(ids)
+
+
+def refresh_plan(plan, start, count, interval, restart):
+    # A changed reference noise level or the refinement boundary forces a miss.
+    # Batch the clock readback across the entire request.
+    clocks = torch.stack([times[indices[start : start + count]] for times, indices in plan]).cpu()
+    last = 0
+    refresh = []
+    for i, clock in enumerate(clocks):
+        write = i in (0, restart) or i - last >= interval or not torch.equal(clocks[last], clock)
+        if write:
+            last = i
+        refresh.append(write)
+    return refresh
+
+
+def configure_attention(blocks, state, opts, device, stats, plan):
+    stats["qkv_chunk"] = opts.qkv_chunk
+    cache = None
+    start = 0
+    refresh = []
+    info = None
+    if opts.ref_kv_blocks:
+        if opts.ref_kv_blocks > len(blocks):
+            raise ValueError("ref_kv_blocks exceeds denoiser depth")
+        start, count = reference_span(state)
+        refresh = refresh_plan(plan, start, count, opts.ref_kv_interval, opts.steps - 1)
+        attn = blocks[0].attn
+        dtype = state.get("prompt_embeds").dtype
+        size = 2 * opts.ref_kv_blocks * count * attn.inner_dim * dtype.itemsize
+        if size > (opts.vram_mib - opts.reserve_mib) * MIB:
+            raise ValueError("Reference KV exceeds budget. Reduce ref_kv_blocks or reference size.")
+        # Reserve the snapshots before the offload planner computes residency.
+        cache = torch.empty(
+            (opts.ref_kv_blocks, 2, 1, count, attn.heads, attn.head_dim), device=device, dtype=dtype
+        )
+        info = stats["reference_kv"] = {
+            "rows": count,
+            "bytes": size,
+            "blocks": opts.ref_kv_blocks,
+            "refreshes": 0,
+            "hits": 0,
+            "refresh_steps": [i for i, v in enumerate(refresh) if v],
+        }
+    for i, block in enumerate(blocks):
+        if opts.qkv_chunk or i < opts.ref_kv_blocks:
+            slot = cache[i] if i < opts.ref_kv_blocks else None
+            block.attn.set_processor(
+                ChunkedAttention(
+                    opts.qkv_chunk,
+                    opts.fused_rope,
+                    start=start,
+                    cache=slot,
+                    refresh=refresh,
+                    stats=info,
+                )
+            )

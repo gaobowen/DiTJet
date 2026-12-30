@@ -1,8 +1,33 @@
-"""Optional Triton W8A16 kernels. Imported only for CUDA BF16 inference."""
+"""Optional Triton W8A16, W4A16 and rotary kernels. Imported only for CUDA BF16 inference."""
 
 import torch
 import triton
 import triton.language as tl
+
+from .quant import INT4_GROUP
+
+
+@triton.jit
+def _expand4(W, S, Y, K: tl.constexpr, PAD: tl.constexpr, GROUP: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    idx = row * PAD + cols
+    valid = cols < K
+    pair = tl.load(W + idx // 2, mask=valid, other=0).to(tl.int32)
+    nibble = (pair >> ((cols & 1) * 4)) & 15
+    delta = ((nibble ^ 8) - 8).to(tl.float32)
+    scale = tl.load(S + idx // GROUP, mask=valid, other=0.0)
+    tl.store(Y + row * K + cols, delta * scale, mask=valid)
+
+
+def expand4(packed, scale, k):
+    """Unpack nibbles and apply the FP32 group scale with one BF16 rounding."""
+    n, p = packed.shape
+    if 2 * p != triton.cdiv(k, INT4_GROUP) * INT4_GROUP or scale.shape != (n, 2 * p // INT4_GROUP):
+        raise ValueError("Invalid INT4 tensor shapes")
+    out = torch.empty((n, k), device=packed.device, dtype=torch.bfloat16)
+    _expand4[(n, triton.cdiv(k, 1024))](packed, scale, out, k, p * 2, INT4_GROUP, 1024)
+    return out
 
 
 @triton.jit
@@ -87,17 +112,21 @@ def _rope_pair(Q, K, C, S, OQ, OK, N, D: tl.constexpr, R: tl.constexpr, BLOCK: t
     s = tl.load(S + angle, mask=rotated, other=0.0).to(tl.bfloat16).to(tl.float32)
     s = tl.where(col < R // 2, -s, s)
     q = tl.load(Q + index, mask=valid, other=0.0).to(tl.float32)
-    k = tl.load(K + index, mask=valid, other=0.0).to(tl.float32)
     q2 = tl.load(Q + other, mask=valid, other=0.0).to(tl.float32)
-    k2 = tl.load(K + other, mask=valid, other=0.0).to(tl.float32)
     # Preserve the two intermediate BF16 roundings of the eager calculation.
     qr = (q * c).to(tl.bfloat16).to(tl.float32) + (q2 * s).to(tl.bfloat16).to(tl.float32)
-    kr = (k * c).to(tl.bfloat16).to(tl.float32) + (k2 * s).to(tl.bfloat16).to(tl.float32)
     tl.store(OQ + index, tl.where(rotated, qr, q), mask=valid)
-    tl.store(OK + index, tl.where(rotated, kr, k), mask=valid)
+    if OK is not None:
+        k = tl.load(K + index, mask=valid, other=0.0).to(tl.float32)
+        k2 = tl.load(K + other, mask=valid, other=0.0).to(tl.float32)
+        kr = (k * c).to(tl.bfloat16).to(tl.float32) + (k2 * s).to(tl.bfloat16).to(tl.float32)
+        tl.store(OK + index, tl.where(rotated, kr, k), mask=valid)
 
 
 def rope_pair(q, k, cos, sin):
+    single = k is None
+    if single:
+        k = q
     if q.ndim != 4 or q.shape != k.shape or q.shape[0] != 1 or not q.is_cuda:
         raise ValueError("Expected a single CUDA H3 Q/K pair")
     _, rows, heads, d = q.shape
@@ -113,7 +142,7 @@ def rope_pair(q, k, cos, sin):
     ):
         raise ValueError("Expected aligned BF16 Q/K and rotary angles")
     oq = torch.empty_like(q, memory_format=torch.contiguous_format)
-    ok = torch.empty_like(oq)
+    ok = None if single else torch.empty_like(oq)
     width = heads * d
     _rope_pair[(rows, triton.cdiv(width, 512))](
         q.contiguous(),
