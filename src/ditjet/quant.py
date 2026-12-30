@@ -82,12 +82,18 @@ class PackedLinear(nn.Module):
     def _count(self, name):
         self.counters[name] = self.counters.get(name, 0) + 1
 
-    def _packed_linear(self, x):
+    def _packed_linear(self, x, out=None):
+        def project(weight):
+            if out is None:
+                return F.linear(x, weight)
+            torch.mm(x.view(-1, self.in_features), weight.t(), out=out.view(-1, self.out_features))
+            return out
+
         four = self.mode == "int4"
         prefix = "int4_" if four else ""
         if self.expanded is not None:
             self._count(prefix + "chunk_reuse")
-            return F.linear(x, self.expanded)
+            return project(self.expanded)
         weight = None
         if self.kernel != "torch" and x.is_cuda and x.dtype == torch.bfloat16 and x.numel():
             try:
@@ -101,7 +107,7 @@ class PackedLinear(nn.Module):
                 ):
                     y = kernels.linear(x, self.packed, self.scale)
                     self._count(prefix + "gemm")
-                    return y
+                    return y if out is None else out.copy_(y)
                 weight = (
                     kernels.expand4(self.packed, self.scale, self.in_features)
                     if four
@@ -122,7 +128,22 @@ class PackedLinear(nn.Module):
                 weight.mul_(self.scale.to(x.dtype))
         if self.reuse:
             self.expanded = weight
-        return F.linear(x, weight)
+        return project(weight)
+
+    def project_into(self, x, out):
+        """Inference-only chunk projection without allocating and copying a second output."""
+        if out.shape != (*x.shape[:-1], self.out_features) or not out.is_contiguous():
+            raise ValueError("Expected a contiguous projection destination of the correct shape")
+        if (
+            self.mode in ("int4", "int8")
+            and self.bias is None
+            and x.is_contiguous()
+            and not torch.is_grad_enabled()
+            and x.dtype == out.dtype
+            and x.device == out.device
+        ):
+            return self._packed_linear(x, out=out)
+        return out.copy_(self(x))
 
     def forward(self, x):
         if self.mode in ("int8", "int4"):

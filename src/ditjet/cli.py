@@ -133,6 +133,18 @@ def main(argv=None):
     p.add_argument(
         "--ref-kv-interval", type=int, default=2, help="Refresh reference KV every N steps"
     )
+    p.add_argument(
+        "--feature-threshold",
+        type=float,
+        default=0.0,
+        help="RES 20 middle residual reuse threshold, 0 disables",
+    )
+    p.add_argument(
+        "--fast-ffn", action="store_true", help="Fuse H3 SwiGLU and write FFN chunks directly"
+    )
+    p.add_argument(
+        "--fast-attention", action="store_true", help="Fuse H3 Q/K normalization and RoPE"
+    )
     p.add_argument("--int8-kernel", choices=INT8_KERNELS, default=Options.int8_kernel)
     p.add_argument("--no-prefetch", dest="prefetch", action="store_false")
     p.add_argument("--no-adaln-cache", dest="adaln_cache", action="store_false")

@@ -250,3 +250,130 @@ detections fell from 113 to 98 frames. Head angle and occlusion affect
 this measurement. Lower warp error alongside a smaller movement amplitude
 is insufficient evidence for improved physical realism. There is only
 one seed per prompt.
+
+## Cross-step reuse and fused blocks
+
+The reference build for this comparison is `db4310f`. Both sides run the
+same mixed INT4 H3 RES 20 model and placement policy. Use the reference
+build's own `benchmarks/r2v.py` and `src` on the first invocation for an
+exact historical baseline. To isolate the three switches on the same
+build, run the commands below as written. Keep one GPU visible, use
+warmed DiT, text and RefMod caches and choose new output paths.
+
+```bash
+case_name=person
+prefix="outputs/reuse-$case_name-7g"
+budget=(--vram-mib 6528 --allocator-mib 6528)
+common=(--recipe r2v --case "$case_name" --quantization mixed-int4
+        --int4-edge-blocks 4 --joint-kv --text-quantization int4
+        --refmod-cache .ditjet/refmod --qkv-chunk 4096
+        --ref-kv-blocks 8 --ref-kv-interval 2)
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" --output "$prefix-before.mp4"
+python benchmarks/r2v.py "${common[@]}" "${budget[@]}" --feature-threshold 0.12 \
+  --fast-ffn --fast-attention --output "$prefix-after.mp4"
+python benchmarks/compare.py --features "$prefix-before.json" "$prefix-after.json"
+python benchmarks/quality.py --case "$case_name" "$prefix-before.mp4" "$prefix-after.mp4" \
+  --output "$prefix-quality.json"
+python benchmarks/motion.py "$prefix-before.mp4" "$prefix-after.mp4" \
+  --output "$prefix-flow.json"
+python benchmarks/blocks.py --tokens 8192 --repeats 20 --output outputs/blocks.json
+```
+
+Repeat the video tests for `market` and `pair`. For the uncapped A100 use
+`budget=(--vram-mib 40960)` and change the file prefix. Measure the whole
+device separately. The 6,528 MiB allocator limit reserves room for CUDA
+overhead inside a 7 GiB target. The comparator's `--features` option
+allows the three new switches to vary while checking the seed, inputs,
+model, precision, requested KV depth, placement policy and hardware.
+Check the effective reference KV depth and actual `features.hit_steps`.
+For a kernel-only video comparison, omit `--feature-threshold`. Review the
+four events per case against the frames and score with `benchmarks/events.py`
+as above. Only reuse annotations across files with the same SHA-256.
+
+### Block measurements
+
+On the same A100 PCIe 40 GB, each path used identical packed weights
+and 8,192 random BF16 rows with the H3 projection sizes. These are the
+medians of 20 CUDA event timings after three warmups, without streaming
+or residual reuse. Peak counts additional PyTorch allocations including
+the output. Error is relative to the original path on the same inputs.
+
+| Block | Baseline ms | Fused ms | Extra peak MiB, before → after | Max absolute error |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed middle FFN (INT4) | 21.468 | 20.058 | 638 → 610 | 0 |
+| Edge FFN (INT8) | 21.024 | 20.338 | 637 → 609 | 0 |
+| Dense attention (INT8) | 28.419 | 24.796 | 691 → 522.4 | 0.000244 |
+
+A small arithmetic difference can accumulate over many blocks. End-to-end
+video deltas below include both fusions and approximate residual reuse.
+
+### H3 RES 20 results with all three switches
+
+One serial run per configuration on physical GPU 4, with one fixed seed per
+case, 512 × 288, 124 frames at 24 fps. Elapsed time includes verification,
+loading, generation and export. The external 500 ms device samples can
+miss brief peaks. The uncapped runs use a placement target of 40,960 MiB.
+These observations describe an A100, including the tests with a 7 GiB
+budget. The times do not estimate RTX 3070 latency.
+
+| Case | Budget | End-to-end s | Time saved | Denoise s | Peak MiB | Denoise swap GiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| person | 7 GiB | 71.36 → 60.41 | 15.4% | 54.48 → 43.51 | 7033 → 6925 | 201.25 → 150.94 |
+| person | Open | 75.05 → 63.49 | 15.4% | 55.67 → 43.94 | 16775 → 16667 | 0.00 → 0.00 |
+| market | 7 GiB | 73.03 → 60.85 | 16.7% | 55.12 → 43.52 | 6885 → 6821 | 201.25 → 150.94 |
+| market | Open | 74.24 → 62.83 | 15.4% | 55.02 → 44.32 | 16779 → 16671 | 0.00 → 0.00 |
+| pair | 7 GiB | 78.48 → 65.62 | 16.4% | 61.29 → 47.85 | 7051 → 7023 | 201.25 → 156.23 |
+| pair | Open | 84.33 → 69.06 | 18.1% | 61.87 → 49.25 | 17003 → 17003 | 0.00 → 0.00 |
+
+Each case has identical video file hashes between budgets within a given
+version. The following results therefore apply to both budgets. DINOv2
+scores compare each full reference against the generated frame using
+the model's center crop. The face column uses only frames with detections
+in both versions. Warp MAE uses 8-bit pixel units.
+
+| Case | MUSIQ | Person | Market | Shared face | Visible events / 4 | Warp MAE | Residual px/frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| person | 73.88 → 74.17 | 0.7621 → 0.7621 | — | 0.4912 → 0.4924 (124) | 3 → 3 | 0.697 → 0.701 | 0.132 → 0.133 |
+| market | 68.75 → 69.31 | — | 0.9343 → 0.9362 | — | 3 → 3 | 1.207 → 1.236 | 0.015 → 0.015 |
+| pair | 68.99 → 69.13 | 0.1136 → 0.1174 | 0.8007 → 0.7948 | 0.4110 → 0.4127 (97) | 4 → 4 | 1.483 → 1.484 | 0.332 → 0.328 |
+
+Visible evidence spans below are one-based and inclusive. A dash means the
+action could not be confirmed. Occlusion in the pair case concerns the
+rider behind the person. In the market it concerns the rider and walkers.
+
+| Case | Event | Before | After |
+| --- | --- | ---: | ---: |
+| person | grasp | — | — |
+| person | lift | 12–28 | 13–29 |
+| person | sip | 33–78 | 33–78 |
+| person | return | 96–113 | 96–115 |
+| market | pedal | 1–42 | 5–43 |
+| market | depth | 1–98 | 1–98 |
+| market | walk | 1–44 | 1–46 |
+| market | occlusion | — | — |
+| pair | approach | 1–38 | 1–38 |
+| pair | turn | 33–60 | 33–62 |
+| pair | return | 68–92 | 70–94 |
+| pair | occlusion | 37–104 | 38–106 |
+
+Both versions retained eight KV blocks. The 0.12 gate accepted all five
+eligible passes in all six candidate runs. This lowered the number of DiT
+block calls from 1,000 to 810 per clip. The largest observed relative change
+was 0.0594, so these samples do not establish an optimal threshold. All 20
+solver updates ran. The 7 GiB runs kept 12 blocks resident except for the
+optimized two-reference case, which kept 11. The average denoiser weight
+transfer fell by 24.1%. Both uncapped paths kept all 50 blocks resident.
+Mean end-to-end time fell by 16.2% under the budget and 16.4% uncapped.
+
+The hand is already on the mug at the start of each person clip. In both
+market clips, the gap between the rider and the walkers narrows without a
+clear overlap and separation. In each paired clip the rider becomes
+visible again over the subject's shoulder. These are visible prompt
+events. The scores cannot establish the rider's trajectory while occluded
+or overall physical realism.
+
+Mean MUSIQ rose from 70.54 to 70.87. In the paired case, the face
+similarity rose by 0.0017 on 97 common frames and the market score fell
+by 0.0059. The right flower-stall crop fell by 0.0146 in the market clip
+and 0.0097 in the paired clip. Warp MAE increased slightly in all three
+cases. There is no clear evidence of better physics from this sample.

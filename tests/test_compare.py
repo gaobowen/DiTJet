@@ -157,3 +157,23 @@ def test_mixed_comparison_keeps_text_and_kv_settings(tmp_path):
         paths[1].write_text(json.dumps(changed))
         with pytest.raises(ValueError, match="settings differ"):
             compare(paths, mixed=True)
+
+
+def test_feature_comparison_keeps_precision_and_inputs():
+    settings = run_path(str(Path(__file__).parents[1] / "benchmarks" / "compare.py"))["settings"]
+    profile = {
+        "revision": "h3",
+        "workflow": "ref2va",
+        "hardware": {"uuid": "gpu"},
+        "prompt": "A bicycle moves.",
+        "input_sha256": [{"kind": "image", "sha256": "same"}],
+        "options": {"quantization": "mixed-int4", "sampler": "res20", "seed": 42},
+    }
+    candidate = profile | {
+        "options": profile["options"]
+        | {"feature_threshold": 0.12, "fast_attention": True, "fast_ffn": True}
+    }
+    assert settings(candidate) != settings(profile)
+    assert settings(candidate, features=True) == settings(profile, features=True)
+    candidate["options"]["quantization"] = "int8"
+    assert settings(candidate, features=True) != settings(profile, features=True)

@@ -258,6 +258,39 @@ At the 7 GiB target, denoising transfers fell by 30% with no consistent
 end-to-end gain. The placement target alone does not enforce a process-wide
 cap.
 
+### Cross-step reuse, fused FFN and attention
+
+All three switches default to off. For an original H3 RES 20 run, add any
+combination of these flags to the mixed INT4 generation command above.
+
+* `--feature-threshold 0.12` enables approximate reuse of the middle of
+  the DiT on passes 6, 8, 10, 12 and 14 (one-based). With eight reference
+  KV blocks the engine always runs blocks 1–8 and 47–50. A larger requested
+  KV depth extends the protected prefix. On a hit it adds the previous
+  full pass's middle-block residual to the **current** prefix output and
+  skips both the middle blocks and their swap transfers. All 20 solver
+  updates still run. Refinement passes always run the full stack.
+* The gate samples up to 128 generated rows per modality and every 16th
+  feature channel. Both video and audio must stay within the threshold
+  for mean absolute change divided by previous mean absolute magnitude.
+  A change in reference noise forces a full pass. The BF16 residual lives
+  for one request and can reduce the number of resident weights. This
+  approximation can change motion and appearance. Set the threshold to
+  zero to disable it while retaining the two independent kernel options.
+* `--fast-ffn` fuses the SwiGLU gate and multiplication in Triton and
+  projects packed FFN chunks into the result buffer where possible.
+* `--fast-attention` fuses Q/K RMS normalization and rotary embedding
+  in Triton and writes K/V into the attention buffers. It works with
+  `--qkv-chunk` and reference KV reuse. Queries retain access to all
+  unmasked keys. This path handles RoPE itself.
+
+Use `Options(sampler="res20", feature_threshold=0.12, fast_ffn=True,
+fast_attention=True)` in Python. Inspect `features.hit_steps`,
+`features.relative_l1`, `fast_ffn.fused_chunks` and
+`fast_attention.norm_rope` under `stages.denoise.denoise` in the profile.
+The recorded block interval `[first, stop)` is zero-based. See the
+[paired benchmark and scoring guide](benchmarks/references/README.md#cross-step-reuse-and-fused-blocks).
+
 ### Sol INT8 video decoding
 
 Select `--video-decoder sol-int8` independently of the denoiser. The

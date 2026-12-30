@@ -75,13 +75,28 @@ class CpuEmbedding(nn.Module):
 
 
 class ChunkedFF(nn.Module):
-    def __init__(self, ff, chunk=1024):
+    def __init__(self, ff, chunk=1024, *, fast_stats=None):
         super().__init__()
         self.ff = ff
         self.chunk = chunk
+        self.fast_stats = fast_stats
+
+    def _chunk(self, src, dest):
+        from .quant import PackedLinear
+
+        if self.fast_stats is not None and src.is_cuda and src.dtype == torch.bfloat16:
+            from .kernels import swiglu
+
+            act, dropout, down = self.ff.net
+            gated = dropout(swiglu(act.proj(src)))
+            self.fast_stats["fused_chunks"] = self.fast_stats.get("fused_chunks", 0) + 1
+            if isinstance(down, PackedLinear):
+                return down.project_into(gated, dest)
+            return dest.copy_(down(gated))
+        return dest.copy_(self.ff(src))
 
     def forward(self, x):
-        if x.size(1) <= self.chunk:
+        if x.size(1) <= self.chunk and self.fast_stats is None:
             return self.ff(x)
         from .quant import PackedLinear
 
@@ -97,7 +112,7 @@ class ChunkedFF(nn.Module):
             for layer in linears:
                 layer.reuse = True
             for dest, src in zip(result.split(self.chunk, 1), x.split(self.chunk, 1)):
-                dest.copy_(self.ff(src))
+                self._chunk(src, dest)
         finally:
             for layer in linears:
                 layer.reuse = False

@@ -251,3 +251,108 @@ def rope_pair(q, k, cos, sin):
         enable_fp_fusion=False,
     )
     return oq, ok
+
+
+@triton.jit
+def _swiglu(X, Y, N, D: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    src = i + i // D * D
+    v = tl.load(X + src, mask=i < N, other=0.0).to(tl.float32)
+    g = tl.load(X + src + D, mask=i < N, other=0.0).to(tl.float32)
+    # Preserve the BF16 activation boundary of the two eager operations.
+    silu = (g / (1.0 + tl.exp(-g))).to(tl.bfloat16).to(tl.float32)
+    tl.store(Y + i, v * silu, mask=i < N)
+
+
+def swiglu(x):
+    """One pass over H3's packed [value, gate] projection."""
+    if not x.is_cuda or x.dtype != torch.bfloat16 or x.shape[-1] % 2:
+        raise ValueError("Expected CUDA BF16 SwiGLU pairs")
+    d = x.shape[-1] // 2
+    y = x.new_empty((*x.shape[:-1], d))
+    if y.numel():
+        _swiglu[(triton.cdiv(y.numel(), 1024),)](x.contiguous(), y, y.numel(), d, 1024)
+    return y
+
+
+@triton.jit
+def _norm_rope(
+    X,
+    W,
+    C,
+    S,
+    Y,
+    EPS: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # A program normalizes BLOCK heads in one token and reuses its rotary rows.
+    row = tl.program_id(0)
+    heads = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    col = tl.arange(0, D)
+    base = (row * H + heads)[:, None] * D
+    ix = base + col[None, :]
+    valid = heads[:, None] < H
+    x = tl.load(X + ix, mask=valid, other=0.0).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(x * x, axis=1) / D + EPS)
+    weight = tl.load(W + col).to(tl.float32)
+    norm = (x * inv[:, None] * weight[None, :]).to(tl.bfloat16)
+    # Pair within the rotary prefix only. The final D-R columns are normalized too.
+    rot = col < R
+    half = col < R // 2
+    partner = col + tl.where(rot, tl.where(half, R // 2, -(R // 2)), 0)
+    other = tl.gather(norm, tl.broadcast_to(partner[None, :], (BLOCK, D)), axis=1)
+    c = tl.load(C + row * R + col, mask=rot, other=1.0).to(tl.bfloat16)
+    s = tl.load(S + row * R + col, mask=rot, other=0.0).to(tl.bfloat16)
+    sin = tl.where(half, -s.to(tl.float32), s.to(tl.float32))
+    a = (norm.to(tl.float32) * c[None, :].to(tl.float32)).to(tl.bfloat16)
+    b = (other.to(tl.float32) * sin[None, :]).to(tl.bfloat16)
+    tl.store(Y + ix, a.to(tl.float32) + b.to(tl.float32), mask=valid)
+
+
+def norm_rope(x, norm, cos, sin, out=None):
+    """Write RMS-normalized rotated Q or K directly into a packed BF16 buffer."""
+    batch, rows, heads, d = x.shape
+    r = cos.shape[-1]
+    if (
+        batch != 1
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or d <= 0
+        or (d & (d - 1)) != 0
+        or d > 256
+        or not 0 < r <= d
+        or r % 2
+        or cos.shape != (rows, r)
+        or sin.shape != cos.shape
+        or norm.weight.shape != (d,)
+        or any(t.device != x.device for t in (norm.weight, cos, sin))
+    ):
+        raise ValueError("Expected single-sequence H3 BF16 heads and matching rotary angles")
+    if out is None:
+        out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    if (
+        out.shape != x.shape
+        or out.device != x.device
+        or out.dtype != x.dtype
+        or not out.is_contiguous()
+    ):
+        raise ValueError("Expected a contiguous Q/K output")
+    eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
+    _norm_rope[(rows, triton.cdiv(heads, 8))](
+        x.contiguous(),
+        norm.weight.contiguous(),
+        cos.contiguous(),
+        sin.contiguous(),
+        out,
+        eps,
+        heads,
+        d,
+        r,
+        8,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return out

@@ -25,7 +25,9 @@ def _projection(layer):
 
 
 class ChunkedAttention:
-    def __init__(self, chunk, fused=False, *, start=0, cache=None, refresh=(), stats=None):
+    def __init__(
+        self, chunk, fused=False, *, start=0, cache=None, refresh=(), stats=None, fast_stats=None
+    ):
         self.chunk = chunk
         self.fused = fused
         self.start = start
@@ -33,6 +35,7 @@ class ChunkedAttention:
         self.refresh = refresh
         self.stats = stats
         self.step = 0
+        self.fast_stats = fast_stats
 
     def rotate(self, x, angles, i, j):
         if angles is None:
@@ -43,6 +46,20 @@ class ChunkedAttention:
 
             return rope_pair(x, None, cos[i:j], sin[i:j])[0]
         return _apply_rotary_emb(x, cos[i:j], sin[i:j])
+
+    def normalize(self, x, norm, angles, i, j, out=None):
+        if (
+            self.fast_stats is not None
+            and angles is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+        ):
+            from .kernels import norm_rope
+
+            self.fast_stats["norm_rope"] = self.fast_stats.get("norm_rope", 0) + 1
+            return norm_rope(x, norm, angles[0][i:j], angles[1][i:j], out)
+        result = self.rotate(norm(x), angles, i, j)
+        return result if out is None else out.copy_(result)
 
     def __call__(self, attn, hidden_states, rotary_emb=None, attention_mask=None):
         x = hidden_states
@@ -70,10 +87,18 @@ class ChunkedAttention:
                 for lo, hi in spans:
                     for i in range(lo, hi, chunk):
                         j = min(i + chunk, hi)
+                        if (
+                            dest is value
+                            and self.fast_stats is not None
+                            and isinstance(linear, PackedLinear)
+                        ):
+                            linear.project_into(x[:, i:j], dest[:, i:j].flatten(2))
+                            continue
                         part = linear(x[:, i:j]).view(1, j - i, attn.heads, attn.head_dim)
                         if dest is key:
-                            part = self.rotate(attn.norm_k(part), rotary_emb, i, j)
-                        dest[:, i:j].copy_(part)
+                            self.normalize(part, attn.norm_k, rotary_emb, i, j, dest[:, i:j])
+                        else:
+                            dest[:, i:j].copy_(part)
                         del part
         if self.cache is not None and refresh:
             self.cache[0].copy_(key[:, a:b])
@@ -85,7 +110,7 @@ class ChunkedAttention:
             for i in range(0, rows, chunk):
                 j = min(rows, i + chunk)
                 q = attn.to_q(x[:, i:j]).view(1, j - i, attn.heads, attn.head_dim)
-                q = self.rotate(attn.norm_q(q), rotary_emb, i, j)
+                q = self.normalize(q, attn.norm_q, rotary_emb, i, j)
                 mask = attention_mask
                 if mask is not None and mask.size(-2) != 1:
                     mask = mask[..., i:j, :]
@@ -145,8 +170,15 @@ def configure_attention(blocks, state, opts, device, stats, plan):
     if opts.joint_kv and device.type == "cuda":
         from .memory import block_bytes, plan_joint, weight_budget
 
+        # The residual is already allocated. The range wrapper may also
+        # retain its BF16 input while inner blocks execute.
+        headroom = stats.get("features", {}).get("bytes", 0)
         placement = plan_joint(
-            [block_bytes(b) for b in blocks], weight_budget(opts), opts.prefetch, depth, unit
+            [block_bytes(b) for b in blocks],
+            weight_budget(opts) - headroom,
+            opts.prefetch,
+            depth,
+            unit,
         )
         depth = placement.kv_blocks
     if opts.ref_kv_blocks:
@@ -167,8 +199,12 @@ def configure_attention(blocks, state, opts, device, stats, plan):
             "hits": 0,
             "refresh_steps": [i for i, v in enumerate(refresh) if v],
         }
+    fast_stats = None
+    if opts.fast_attention:
+        stats["attention"] = "dense-fused-norm-rope" if device.type == "cuda" else "dense"
+        fast_stats = stats["fast_attention"] = {}
     for i, block in enumerate(blocks):
-        if opts.qkv_chunk or i < depth:
+        if opts.fast_attention or opts.qkv_chunk or i < depth:
             slot = cache[i] if i < depth else None
             block.attn.set_processor(
                 ChunkedAttention(
@@ -178,6 +214,7 @@ def configure_attention(blocks, state, opts, device, stats, plan):
                     cache=slot,
                     refresh=refresh,
                     stats=info,
+                    fast_stats=fast_stats,
                 )
             )
     return placement

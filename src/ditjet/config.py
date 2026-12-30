@@ -44,6 +44,9 @@ class Options:
     ref_kv_interval: int = 2
     int4_edge_blocks: int = 4
     joint_kv: bool = False
+    feature_threshold: float = 0.0
+    fast_ffn: bool = False
+    fast_attention: bool = False
 
     def __post_init__(self):
         if self.video_decoder not in VIDEO_DECODERS:
@@ -70,6 +73,12 @@ class Options:
             object.__setattr__(self, "steps", fixed or 50)
         elif fixed and self.steps != fixed:
             raise ValueError(f"{self.sampler} requires {fixed} grid nodes including zero")
+        if not 0 <= self.feature_threshold <= 1:
+            raise ValueError("feature_threshold must be between 0 and 1")
+        if self.feature_threshold and (self.denoiser != "h3" or self.sampler != "res20"):
+            raise ValueError("Feature reuse requires original H3 RES 20")
+        if (self.fast_ffn or self.fast_attention) and self.denoiser != "h3":
+            raise ValueError("Fused FFN and Q/K normalization require original H3")
         if self.int8_kernel not in INT8_KERNELS:
             raise ValueError(f"int8_kernel must be one of {INT8_KERNELS}")
         if self.int4_edge_blocks < 0:
@@ -77,7 +86,7 @@ class Options:
         if self.joint_kv and self.denoiser != "h3":
             raise ValueError("Joint planning requires original H3 projections")
         if self.quantization not in DIT_MODES:
-            raise ValueError(f"quantization must be one of {MODES}")
+            raise ValueError(f"quantization must be one of {DIT_MODES}")
         if self.text_quantization not in TEXT_MODES:
             raise ValueError(f"text_quantization must be one of {TEXT_MODES}")
         if self.qkv_chunk < 0 or self.ref_kv_blocks < 0 or self.ref_kv_interval < 2:

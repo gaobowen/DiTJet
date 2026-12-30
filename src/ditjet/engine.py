@@ -129,6 +129,7 @@ def _condition(pipe, block, state, model, device, opts, stats, scratch, vision):
 
 
 def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
+    from .features import prepare_reuse, reuse_blocks
     from .memory import stream_blocks
     from .models import ChunkedFF, FusedRoPEAttention, cache_adaln, cache_prompt
     from .refine import refine_plan, refine_video
@@ -147,16 +148,18 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
     blocks = model.transformer_blocks
     if opts.denoiser == "h3":
         _prepare_blocks(blocks, opts.quantization, device, scratch, name, opts, stats)
+    ffn_stats = stats.setdefault("fast_ffn", {}) if opts.fast_ffn else None
     for layer in blocks:
-        layer.ff = ChunkedFF(layer.ff)
+        layer.ff = ChunkedFF(layer.ff, fast_stats=ffn_stats)
         if opts.fused_rope:
             layer.attn.set_processor(FusedRoPEAttention())
     stats["attention"] = "dense-fused-rope" if opts.fused_rope else "dense"
     for key, module in model.named_children():
         if key != "transformer_blocks":
             module.to(device)
+    reuse = prepare_reuse(model, state, opts, stats)
     placement = None
-    if opts.qkv_chunk or opts.ref_kv_blocks or opts.joint_kv:
+    if opts.qkv_chunk or opts.ref_kv_blocks or opts.joint_kv or opts.fast_attention:
         from .attention import configure_attention
 
         placement = configure_attention(
@@ -164,7 +167,17 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
         )
     setattr(pipe, name, model)
     try:
-        with stream_blocks(blocks, device, opts, stats, placement=placement):
+        with (
+            stream_blocks(
+                blocks,
+                device,
+                opts,
+                stats,
+                placement=placement,
+                reuse_span=reuse[0] if reuse else None,
+            ),
+            reuse_blocks(model, reuse),
+        ):
             block(pipe, state)
             if extra:
                 refine_video(pipe, block, state, opts, sigmas, extra)

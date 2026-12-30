@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 
-def settings(report, *, p0=False, mixed=False):
+def settings(report, *, p0=False, mixed=False, features=False):
     inputs = report.get("input_sha256", [])
     if report["workflow"] != "t2va" and not inputs:
         raise ValueError("Missing conditioning media hashes")
@@ -29,6 +29,15 @@ def settings(report, *, p0=False, mixed=False):
     options.setdefault("ref_kv_interval", 2)
     options.setdefault("joint_kv", False)
     options.setdefault("int4_edge_blocks", 4)
+    for key, default in (
+        ("feature_threshold", 0.0),
+        ("fast_ffn", False),
+        ("fast_attention", False),
+    ):
+        if features:
+            options.pop(key, None)
+        else:
+            options.setdefault(key, default)
     if mixed:
         if options.get("quantization") not in ("int8", "mixed-int4") or options["denoiser"] != "h3":
             raise ValueError("Mixed comparison expects original H3 INT8 or mixed-int4")
@@ -84,6 +93,11 @@ def summarize(path, report):
         "int4_edge_blocks": opts.get("int4_edge_blocks"),
         "joint_kv": opts.get("joint_kv", False),
         "plan": denoise["plan"],
+        "features": denoise.get("features"),
+        "fast_ffn": denoise.get("fast_ffn"),
+        "fast_attention": denoise.get("fast_attention"),
+        "block_calls": sum(s.get("calls", 0) for s in denoise["layers"]),
+        "denoiser_swap_gib": denoise.get("swap_h2d_bytes", 0) / 2**30,
         "resident_weight_bytes": denoise.get("resident_weight_bytes"),
         "int4_ffn_blocks": denoise.get("int4_ffn_blocks"),
         "mixed_cache": denoise.get("mixed-int4_cache"),
@@ -127,10 +141,10 @@ def summarize(path, report):
     return result
 
 
-def compare(paths, *, p0=False, mixed=False):
+def compare(paths, *, p0=False, mixed=False, features=False):
     reports = [json.loads(p.read_text()) for p in paths]
-    common = settings(reports[0], p0=p0, mixed=mixed)
-    if any(settings(r, p0=p0, mixed=mixed) != common for r in reports[1:]):
+    common = settings(reports[0], p0=p0, mixed=mixed, features=features)
+    if any(settings(r, p0=p0, mixed=mixed, features=features) != common for r in reports[1:]):
         raise ValueError("Model, hardware, prompt or inference settings differ")
     runs = [summarize(p, r) for p, r in zip(paths, reports)]
     for run in runs[1:]:
@@ -171,9 +185,20 @@ if __name__ == "__main__":
         action="store_true",
         help="Allow H3 mixed INT4 precision and joint KV planning differences",
     )
+    parser.add_argument(
+        "--features",
+        action="store_true",
+        help="Allow differences in feature reuse, fused FFN and fused attention",
+    )
     args = parser.parse_args()
     print(
         json.dumps(
-            compare([args.baseline, *args.candidates], p0=args.p0, mixed=args.mixed), indent=2
+            compare(
+                [args.baseline, *args.candidates],
+                p0=args.p0,
+                mixed=args.mixed,
+                features=args.features,
+            ),
+            indent=2,
         )
     )

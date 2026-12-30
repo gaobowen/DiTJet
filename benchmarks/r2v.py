@@ -47,6 +47,9 @@ def run(args):
         quantization=args.quantization,
         int4_edge_blocks=args.int4_edge_blocks,
         joint_kv=args.joint_kv,
+        feature_threshold=args.feature_threshold,
+        fast_ffn=args.fast_ffn,
+        fast_attention=args.fast_attention,
         int8_kernel=args.int8_kernel,
         video_decoder=args.video_decoder,
         fused_rope=args.fused_rope,
@@ -101,7 +104,11 @@ def run(args):
     )
     count = report["steps"]
     assert len(report["sigmas"]) + opts.refine_steps == count + 1
-    assert all(x["calls"] == count for x in stages["denoise.denoise"]["layers"])
+    denoise = stages["denoise.denoise"]
+    reuse = denoise.get("features")
+    for layer in denoise["layers"]:
+        inside = reuse and reuse["first"] <= layer["layer"] < reuse["stop"]
+        assert layer["calls"] == count - (reuse["hits"] if inside else 0)
     with profile.open("x") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
     print(recipe, report["elapsed_s"], report["media"])
@@ -116,6 +123,18 @@ def parse_args(argv=None):
     parser.add_argument("--quantization", choices=DIT_MODES, default=Options.quantization)
     parser.add_argument("--int4-edge-blocks", type=int, default=Options.int4_edge_blocks)
     parser.add_argument("--joint-kv", action="store_true")
+    parser.add_argument(
+        "--feature-threshold",
+        type=float,
+        default=0.0,
+        help="RES 20 middle residual reuse threshold, 0 disables",
+    )
+    parser.add_argument(
+        "--fast-ffn", action="store_true", help="Fuse H3 SwiGLU and write FFN chunks directly"
+    )
+    parser.add_argument(
+        "--fast-attention", action="store_true", help="Fuse H3 Q/K normalization and RoPE"
+    )
     parser.add_argument("--int8-kernel", choices=INT8_KERNELS, default="auto")
     parser.add_argument("--refmod-cache", type=Path)
     parser.add_argument("--qkv-chunk", type=int, default=0)

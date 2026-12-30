@@ -255,14 +255,17 @@ def _upload_residents(blocks, indices, sizes, device, report):
 
 
 @contextmanager
-def stream_blocks(blocks, device, options, report, *, reserve=None, placement=None):
+def stream_blocks(
+    blocks, device, options, report, *, reserve=None, placement=None, reuse_span=None
+):
     """A stage owns its blocks. Resident modules are discarded at stage exit."""
     if device.type == "cpu":
         yield
         return
     sizes = [block_bytes(block) for block in blocks]
     if placement is None:
-        plan = plan_blocks(sizes, weight_budget(options, reserve), options.prefetch)
+        headroom = report["features"]["bytes"] if reuse_span is not None else 0
+        plan = plan_blocks(sizes, weight_budget(options, reserve) - headroom, options.prefetch)
     else:
         plan = placement
     stream = torch.cuda.Stream() if plan.slots == 2 else None
@@ -278,6 +281,22 @@ def stream_blocks(blocks, device, options, report, *, reserve=None, placement=No
     resident = set(range(plan.resident) if plan.resident_indices is None else plan.resident_indices)
     swaps = [i for i in range(len(blocks)) if i not in resident]
     positions = {i: j for j, i in enumerate(swaps)}
+
+    def segment(i):
+        if reuse_span is None:
+            return 0
+        lo, hi = reuse_span
+        return int(i >= lo) + int(i >= hi)
+
+    # Never enqueue a copy across a conditional range. This also handles a
+    # fully resident prefix or tail and odd numbers of swapped middle blocks.
+    preloaded = set()
+    if plan.slots == 2:
+        for j, i in enumerate(swaps):
+            predecessor = swaps[j - 1] if j else 0
+            if i != 0 and segment(predecessor) == segment(i):
+                preloaded.add(i)
+
     report["resident_weight_bytes"] = sum(sizes[i] for i in resident)
     uploaded = (
         placement is not None
@@ -297,10 +316,10 @@ def stream_blocks(blocks, device, options, report, *, reserve=None, placement=No
 
         def before(module, args):
             if slot:
-                if plan.slots == 1 or i == 0:
+                if i not in preloaded:
                     slot.load(module, layer)
                 slot.bind()
-                if plan.slots == 2 and index + 1 < len(swaps):
+                if index + 1 < len(swaps) and swaps[index + 1] in preloaded:
                     nxt = swaps[index + 1]
                     slots[(index + 1) % 2].load(blocks[nxt], stats[nxt])
             layer["entry"] = _record_peaks(report, device)["current"]
@@ -317,7 +336,7 @@ def stream_blocks(blocks, device, options, report, *, reserve=None, placement=No
                 layer["extra"] = max(layer["extra"], peak - layer["entry"])
             if slot and getattr(slot, "bindings", None):
                 slot.release()
-            if i == 0 and slot is None and plan.slots == 2 and output is not None:
+            if i == 0 and slot is None and swaps and swaps[0] in preloaded and output is not None:
                 # Overlap the first upload with the resident prefix too.
                 slots[0].load(blocks[swaps[0]], stats[swaps[0]])
 
