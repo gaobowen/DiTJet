@@ -108,6 +108,8 @@ def check_inputs(profiles, case, uuid):
         codec = opts.pop("token_history", "bf16" if selective else None)
         compact = opts.pop("compact_weights", False)
         detail = opts.pop("detail_guard", False)
+        if opts.pop("transition_guard", False) and not (i == 2 and history and selective):
+            raise ValueError("Expected transition protection only on the selective candidate")
         profile = opts.pop("vram_profile", None)
         if matched:
             if (
@@ -157,8 +159,50 @@ def check_inputs(profiles, case, uuid):
         common = fingerprint
 
 
+def control_track(quality, reference, span):
+    """Use the no-reuse clip's boxes for both versions, even when a face moves."""
+    if quality.get("case") != "transition":
+        raise ValueError("Expected a transition quality report")
+    for item, edit in zip(quality["runs"], quality["transition"]["runs"], strict=True):
+        if (
+            item["file"] != reference["file"]
+            or edit["file"] != item["file"]
+            or edit["sha256"] != reference["sha256"]
+        ):
+            continue
+        boxes = item["face_boxes"]
+        if len(boxes) != item["frames"] or not 1 <= span[0] <= span[1] <= len(boxes):
+            raise ValueError("Invalid control track length")
+        track = []
+        for frame in range(span[0], span[1] + 1):
+            box = boxes[frame - 1]
+            if box is None:
+                continue
+            x0, y0, x1, y1 = box
+            if not (
+                all(type(v) is int for v in box) and 0 <= x0 < x1 <= 512 and 0 <= y0 < y1 <= 288
+            ):
+                raise ValueError("Invalid control face box")
+            track.append((frame, box))
+        return track
+    raise ValueError("No matching no-reuse clip in the quality report")
+
+
+def face_crops(rgb, track):
+    from torch.nn.functional import interpolate
+
+    return torch.cat(
+        [
+            interpolate(
+                rgb[i - 1 : i, :, y0:y1, x0:x1], size=(64, 64), mode="bilinear", align_corners=False
+            )
+            for i, (x0, y0, x1, y1) in track
+        ]
+    )
+
+
 @torch.inference_mode()
-def evaluate(videos, case):
+def evaluate(videos, case, control_quality=None):
     from motion import decode
     from pyiqa.archs.ssim_arch import ssim
 
@@ -189,6 +233,15 @@ def evaluate(videos, case):
         # Use only the intersection of all second shots.
         span = (max(excluded) + 2, span[1])
 
+    track = None
+    if control_quality is not None:
+        if case != "transition":
+            raise ValueError("A control face track requires the transition case")
+        track = control_track(control_quality, files[0], span)
+        if len(track) >= 2:
+            target = face_crops(ref, track)
+            gaps = {i for i in range(len(track) - 1) if track[i + 1][0] != track[i][0] + 1}
+
     runs = []
     for path, info in zip(videos[1:], files[1:], strict=True):
         clip = load(path)
@@ -199,9 +252,16 @@ def evaluate(videos, case):
                 "focus": measurements(region(clip, case, span), region(ref, case, span), ssim),
             }
         )
+        if track is not None:
+            runs[-1]["tracked_face"] = (
+                measurements(face_crops(clip, track), target, ssim, exclude=gaps)
+                if len(track) >= 2 and len(gaps) < len(track) - 1
+                else None
+            )
         if case == "person":
             runs[-1]["grip"] = measurements(grip_crop(clip), grip_crop(ref), ssim)
     return {
+        "post_face_track": track,
         "grip_xyxy": grip_boxes() if case == "person" else None,
         "reference": files[0],
         "gpu_uuid": uuid,
@@ -221,9 +281,18 @@ if __name__ == "__main__":
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--control-quality",
+        type=Path,
+        help="Use YuNet boxes from the no-reuse transition quality report",
+    )
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Use a new output file")
-    data = evaluate([args.full, args.before, args.after], args.case)
+    data = evaluate(
+        [args.full, args.before, args.after],
+        args.case,
+        json.loads(args.control_quality.read_text()) if args.control_quality else None,
+    )
     with args.output.open("x") as out:
         json.dump(data, out, indent=2, allow_nan=False)

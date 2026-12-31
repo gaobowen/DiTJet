@@ -59,6 +59,23 @@ class ResidualRange(nn.Module):
             stats["decisions"] = {}
         stats.update(hits=0, refreshes=0, hit_steps=[], relative_l1={}, bytes=delta.nbytes)
 
+    def _transition_rows(self, transition, video, previous, decision, args, kwargs):
+        """Return rows only for a protected reuse hit in the first group."""
+        if self.depth != 0 or not transition.selective(self.step):
+            return None
+        cache = self.history.cache if self.history is not None else None
+        if self.history is None or (cache is not None and not cache.matches(self.depth, self.step)):
+            decision["fallback"] = "missing transition history"
+        elif kwargs or len(args) != 3:
+            decision["fallback"] = "unsupported block arguments"
+        else:
+            active = transition.select(video, previous, decision)
+            if active is not None:
+                return active
+        if cache is not None:
+            cache.report["dense_fallbacks"] += 1
+        return None
+
     def forward(self, x, *args, **kwargs):
         step = self.step
         self.step += 1
@@ -101,7 +118,21 @@ class ResidualRange(nn.Module):
                     )
                     previous, self.video = self.video, None
                     decision = self.stats["decisions"][str(step + 1)]
-                    if self.history is not None and decision["reason"] in ("local", "upstream"):
+                    transition = getattr(self.guard, "transition", None)
+                    if transition is not None and transition.cut is not None:
+                        decision["cut"] = transition.cut
+                        # Do not weaken a motion veto. Propagate a freshly
+                        # updated layout through the remaining layer groups.
+                        if hit:
+                            decision["reason"] = "transition"
+                            self.guard.upstream = 0.0
+                            hit = False
+                            active = self._transition_rows(
+                                transition, video, previous, decision, args, kwargs
+                            )
+                            if active is not None:
+                                return self.history.recompute(self, x, args, active, decision)
+                    elif self.history is not None and decision["reason"] in ("local", "upstream"):
                         from .tokens import active_rows
 
                         wide = cache is not None and cache.report["multi_reference"]
@@ -155,6 +186,12 @@ class GuardedRanges(nn.Module):
     def forward(self, x, *args, **kwargs):
         skipped = 0
         first = self.ranges[0]
+        transition = getattr(first.guard, "transition", None)
+        if transition is not None:
+            if first.step + 1 in first.eligible:
+                transition.observe(first.guard.scheduler.previous, first.step + 2, predict=True)
+            elif first.step in first.eligible:
+                transition.observe(first.guard.scheduler.previous, first.step + 1, predict=False)
         if first.step + 1 in first.eligible and first.history is not None:
             cache = first.history.cache
             if cache is not None:
@@ -223,6 +260,10 @@ def prepare_reuse(model, state, opts, stats, *, scheduler=None):
     )
     video = state.get("video_indices")[state.get("num_condition_video_rows", 0) :]
     guard = MotionGuard(scheduler, grid, video, info)
+    if opts.transition_guard:
+        from .transition import TransitionGuard
+
+        guard.transition = TransitionGuard(grid, info)
     # Multi-reference inputs retain their occlusion policy and halo.
     if (
         opts.detail_guard

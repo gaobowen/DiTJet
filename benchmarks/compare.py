@@ -18,6 +18,7 @@ def settings(
     history=False,
     transport=False,
     adaptive=False,
+    transition=False,
 ):
     inputs = report.get("input_sha256", [])
     if report["workflow"] != "t2va" and not inputs:
@@ -28,6 +29,22 @@ def settings(
     for key in ("compact_weights", "detail_guard"):
         options.setdefault(key, False)
     options.setdefault("vram_profile", None)
+    options.setdefault("transition_guard", False)
+    if transition:
+        if any((p0, mixed, features, guard, tokens, history, transport, adaptive)):
+            raise ValueError("Compare transition protection independently")
+        if not (
+            options.get("sampler") == "res20"
+            and options.get("denoiser") == "h3"
+            and options["token_recompute"]
+            and options.get("motion_guard")
+        ):
+            raise ValueError("Expected H3 RES 20 with selective recomputation")
+        options.pop("transition_guard")
+        stage = report["stages"]["denoise.denoise"]
+        options["effective_kv"] = stage["plan"]["kv_blocks"]
+        options["effective_qkv"] = stage["qkv_chunk"]
+        options["effective_ffn"] = stage.get("adaptive", {}).get("ffn_chunk", 1024)
     if adaptive:
         if any((p0, mixed, features, guard, tokens, history, transport)):
             raise ValueError("Compare adaptive planning independently")
@@ -108,7 +125,7 @@ def settings(
     motion = guard or tokens or history or transport
     if motion and not options.get("feature_threshold"):
         raise ValueError("Motion comparison requires enabled feature reuse")
-    if motion or adaptive:
+    if motion or adaptive or transition:
         for key in ("int8_kernel", "fused_rope"):
             options[key] = report["options"].get(key)
     options.setdefault("sampler", "res20" if recipe == "r2v" else "euler")
@@ -185,6 +202,7 @@ def summarize(path, report):
         "cross_group_prefetches": denoise.get("cross_group_prefetches", 0),
         "compact_weights": opts.get("compact_weights", False),
         "detail_guard": opts.get("detail_guard", False),
+        "transition_guard": opts.get("transition_guard", False),
         "transport": denoise.get("compact_weights"),
         "motion_guard": opts.get("motion_guard", False),
         "fast_ffn": denoise.get("fast_ffn"),
@@ -248,6 +266,7 @@ def compare(
     history=False,
     transport=False,
     adaptive=False,
+    transition=False,
 ):
     reports = [json.loads(p.read_text()) for p in paths]
     flags = {
@@ -259,7 +278,13 @@ def compare(
         "history": history,
         "transport": transport,
         "adaptive": adaptive,
+        "transition": transition,
     }
+    if transition and (
+        reports[0]["options"].get("transition_guard")
+        or any(not r["options"].get("transition_guard") for r in reports[1:])
+    ):
+        raise ValueError("Expected unprotected baseline then transition-protected candidates")
     common = settings(reports[0], **flags)
     if any(settings(r, **flags) != common for r in reports[1:]):
         raise ValueError("Model, hardware, prompt or inference settings differ")
@@ -332,6 +357,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Compare automatic chunks and residency at the same VRAM limit",
     )
+    parser.add_argument(
+        "--transition-guard",
+        action="store_true",
+        help="Compare post-cut token recomputation at fixed motion and history settings",
+    )
     args = parser.parse_args()
     print(
         json.dumps(
@@ -345,6 +375,7 @@ if __name__ == "__main__":
                 history=args.token_history,
                 transport=args.transport,
                 adaptive=args.adaptive,
+                transition=args.transition_guard,
             ),
             indent=2,
         )

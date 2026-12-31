@@ -55,6 +55,7 @@ class Options:
     compact_weights: bool = False
     detail_guard: bool = False
     vram_profile: str | None = None
+    transition_guard: bool = False
 
     @property
     def adaptive(self):
@@ -109,6 +110,8 @@ class Options:
             )
         if self.detail_guard and not self.motion_guard:
             raise ValueError("Detail guard requires motion_guard")
+        if self.transition_guard and not self.token_recompute:
+            raise ValueError("Transition protection requires token_recompute")
         if self.token_recompute and not self.motion_guard:
             raise ValueError("Token recomputation requires motion_guard")
         if self.token_recompute:

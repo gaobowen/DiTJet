@@ -411,6 +411,32 @@ reference-case names enter the denoiser.
 
 See the [matched tests and hand crops](benchmarks/references/README.md#compact-weight-transport).
 
+### Protecting a shot change
+
+For H3 RES 20, enable `--transition-guard` with `--feature-threshold 0.12
+--motion-guard --token-recompute`. In Python use `transition_guard=True`
+with the corresponding reuse options. This is an opt-in quality setting.
+You can keep `--detail-guard` and `--token-history int8` enabled.
+
+The denoiser looks for a sustained change across most of the generated
+video grid. Two consecutive clean estimates must agree within one latent
+frame. At a confirmed cut, the first middle group can update the rows
+around the edit and a ranked subset of the new shot. If the boundary
+and the entire new shot fit in half the video rows, all of those rows
+are updated without ranking. For longer shots, the ranking uses
+similarity to first-shot patches, nearby matches and local feature drift.
+It needs no face detector, decoded video, prompt tags or manual cut time.
+Existing motion vetoes still force a fresh update. Expect extra computation
+and, with streamed weights, more PCIe traffic on cuts.
+
+The detector targets a single hard cut, with at least five latent frames
+per side and fifteen in total. Short shots, fades and multiple edits are
+outside the tested scope. Inspect `features.transition` in the denoising
+profile for predicted and confirmed zero-based latent positions, and
+`features.groups[].decisions` for actual query counts and dense fallbacks.
+The [transition benchmark](benchmarks/references/README.md#transition-aware-token-recomputation)
+reports decoded frame numbers separately.
+
 ### Sol INT8 video decoding
 
 Select `--video-decoder sol-int8` independently of the denoiser. The

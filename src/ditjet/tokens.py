@@ -96,11 +96,11 @@ class TokenContext:
         return full
 
     @contextmanager
-    def bind(self, layer, index, selected=None):
+    def bind(self, layer, index, selected=None, *, query_cap=None):
         proc = layer.attn.processor
         if proc.cache is not None or proc.context is not None:
             raise RuntimeError("Token replay must be outside the reference KV prefix")
-        proc.context = self, index, selected
+        proc.context = self, index, selected, query_cap
         try:
             yield
         finally:
@@ -115,8 +115,14 @@ class TokenContext:
         selected = torch.cat((prefix, video + self.prefix))
         compact = x.index_select(1, selected)
         chosen_ids = ids.index_select(0, selected)
+        # On A100, one long selective query tile can round differently
+        # from 4096 + a short tail. Keep K/V and dense queries adaptive.
+        cap = 4096 if decision.get("reason") == "transition" else None
+        if cap is not None:
+            limit = group.layers[0].attn.processor.chunk or cap
+            decision["query_chunk"] = min(cap, limit, selected.numel())
         for i, layer in enumerate(group.layers):
-            with self.bind(layer, group.offset + i, selected):
+            with self.bind(layer, group.offset + i, selected, query_cap=cap):
                 compact = layer(compact, temb, chosen_ids, angles)
         result = x + group.delta
         result.index_copy_(1, selected, compact)

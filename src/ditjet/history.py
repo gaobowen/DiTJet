@@ -45,6 +45,10 @@ def forecast(ranges, target, multi):
     from .motion import concentrated, dynamic_threshold, motion_map
 
     guard = ranges[0].guard
+    transition = getattr(guard, "transition", None)
+    if transition is not None and transition.predicted(target):
+        # Correct post-cut rows before the first residual could be reused.
+        return 0 if transition.selective(target) else None
     last = len(ranges) - 1
     # Preserve the layout when combining references. Only the final group
     # may use local replay, and never on the first structural decision.

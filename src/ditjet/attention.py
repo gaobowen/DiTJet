@@ -68,8 +68,9 @@ class ChunkedAttention:
             raise ValueError("Expected one packed H3 sequence with separate Q/K/V")
         kv = x
         query_angles = rotary_emb
+        query_cap = None
         if self.context is not None:
-            history, index, selected = self.context
+            history, index, selected, query_cap = self.context
             if selected is None:
                 history.capture(index, x)
             else:
@@ -120,6 +121,8 @@ class ChunkedAttention:
         # Chunk only the query axis for SDPA. Each query still sees every key.
         del kv
         rows = x.size(1)
+        if query_cap is not None:
+            chunk = min(chunk, query_cap)
         result = x.new_empty((1, rows, attn.inner_dim))
         with _projection(attn.to_q):
             for i in range(0, rows, chunk):

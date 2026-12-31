@@ -1403,3 +1403,184 @@ cross-step reuse disabled, second-shot face and market cosines were
 0.7167. The second-shot subject SSIM of 0.8010 shows measurable pixel
 drift relative to full recomputation. These observations cover one
 transition seed, one subject and two settings.
+
+## Transition-aware token recomputation
+
+The baseline is `f31b62a` with compact projections, adaptive placement,
+INT8 activation history and detail protection. Follow the
+[joint scheduling recipe](#joint-scheduling) with the prefix `p15-`.
+In the updated checkout append `reuse+=(--transition-guard)` before
+the generation loop. Leave the baseline and the four no-reuse controls
+unchanged. Use `compare.py --transition-guard` to allow only this switch
+to change, including a check on the effective QKV and FFN chunk sizes
+and reference KV depth.
+
+The online detector uses the generated video estimate from RES, before
+decoding. For each possible boundary, compare two adjacent five-latent
+averages. Rank sustained change by the jump relative to the median jump
+at the same phase of the five-frame latent cycle. A widespread jump,
+sustained contrast and agreement on two successive estimates are required.
+The profile records zero-based latent positions for each eligible pass.
+These positions are independent of the RGB test on the decoded video.
+
+A predicted cut reserves the first group's INT8 history on passes 8, 10
+and 12. A confirmed cut protects the latent before the boundary and the
+first two latents after it, then ranks remaining patches per frame. At
+most two thirds of all generated video rows can be chosen. The normal
+quota is three quarters of each remaining frame, rounded up. If that
+would leave more than half of the video untouched, expand coverage
+towards half the video, up to all rows in the new shot. When the entire
+second shot fits, skip the feature comparison and take one contiguous
+span. Earlier frames outside the boundary keep their previous residual. Text, audio and reference
+queries stay fresh. Unselected video queries use the saved residual
+while attention still sees all keys and values. A rejected motion gate
+or missing history leads to a full update of the group. A prediction
+that fails confirmation can still change which history was recorded.
+
+For the transition case run the following in place of the final
+`guard.py` invocation. Keep the six-clip quality and single-cut flow
+passes. Verify that the control, baseline and candidate all detect
+the same edit before interpreting the windowed results.
+
+```bash
+python benchmarks/quality.py outputs/p15-transition-{full,before,after}-7g.mp4 \
+  --case transition --output outputs/p15-transition-control.json
+python benchmarks/guard.py outputs/p15-transition-{full,before,after}-7g.mp4 \
+  --case transition --control-quality outputs/p15-transition-control.json \
+  --output outputs/p15-transition-guard.json
+```
+
+The control report must match the no-reuse MP4 by filename and SHA-256.
+Each second-shot face box from that control is applied to all three
+versions on the same frame and resized to 64 × 64 for SSIM. Missing
+boxes are excluded and temporal differences never bridge a gap.
+This measures local drift against the control, including changes in
+pose and position. Reference similarity uses independently detected
+face crops compared with the original image.
+
+### Protection and reuse on the fixed cases
+
+Two successive estimates located the cut at latent index 14 on passes
+6, 8, 10, 12 and 14. The independent decoded check put the first outdoor
+frame at 51. The first group updated 2,700 of 5,328 generated video rows
+on passes 8, 10 and 12. These were the 432 boundary rows and 108 of the
+144 patches in each of the 21 remaining latent frames. All 2,361 prefix
+rows were updated. The other two groups refreshed to propagate the changes.
+
+The transition run executed 898 → 1,000 layer calls, of which 12 → 36
+were selective. The protected version avoided 94,608 query and FFN rows
+relative to updating every row on every call. Full-group reuse previously
+skipped 102 calls, so this change increases compute and repeated weight
+uploads on the edit. At 7 GiB, 36 layer saves and 36 reads moved 1.95 GiB
+of history in total, up from 1.30 GiB. The detector uses an existing
+history slab. No additional group is allocated for a cut.
+
+### Query tile check
+
+A preliminary 14 GiB run used a single 5,061-row attention query tile
+during local replay. Its first group input matched the 7 GiB run on
+pass 8, but the next group's feature probe and the final video differed.
+Changing only the replay query tile to 4,096 + 965 rows at 14 GiB
+reproduced the 7 GiB MP4 byte for byte. The final code limits this
+query tile to 4,096 or the smaller planned size. It leaves dense
+attention, all keys and values, ordinary motion replay and FFN tiling
+unchanged. The actual tile appears as `query_chunk` in the group
+decision. Both constrained profiles were rerun after this change.
+The earlier runs are excluded from the tables.
+
+### Final A100 transition results
+
+The final run used only physical GPU 4, an A100 PCIe 40 GB with PyTorch
+2.10, CUDA 12.8 and expandable segments. Each 512 × 288 clip has 124
+frames at 24 fps. There are 24 timed generations, four 7 GiB controls
+with reuse disabled, and separate tuning and diagnostic runs. Timings
+include the engine call with warm caches. Each pair is measured once.
+The whole-device peak is sampled every 500 ms. Arrows show baseline
+to protected, and a single value indicates equal scores at the displayed
+precision.
+
+| Profile | Mean time, four cases (s) | Peak (MiB) | Cut time (s) | Cut denoising (s) | Cut repeated weight uploads (GiB) | Cut history traffic (GiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| 7 GiB | 58.03 → 59.03 | 7013 | 61.99 → 66.32 | 44.96 → 49.82 | 157.57 → 181.91 | 1.30 → 1.95 |
+| 14 GiB | 59.13 → 59.45 | 14193 → 14199 | 62.93 → 67.04 | 46.15 → 50.39 | 38.98 → 44.13 | 0.98 → 1.46 |
+| Open | 57.59 → 58.70 | 39893 → 39977 | 61.81 → 66.48 | 45.23 → 49.47 | 0.00 | 0.00 |
+
+Outputs were byte-identical across the three budgets for each version.
+On the three continuous shots, the MP4s, motion decisions and weight
+upload counts also matched between versions. No cut was confirmed on
+these clips. The transition profile made all layers resident in the open
+run. Refreshing the layout still took more time without weight swapping.
+
+| Case | MUSIQ | Face cosine | Market cosine | Local SSIM | Region | Warp MAE (8-bit) | Events |
+|---|---:|---:|---:|---:|---|---:|---:|
+| person | 74.156 | 0.4980 | — | 0.9460 | Grip track | 0.716 | 3/4 |
+| market | 69.094 | — | 0.9362 | 0.9310 | Rider and walkers | 1.229 | 3/4 |
+| pair | 69.166 | 0.4061 | 0.7992 | 0.9361 | Shoulder and rider | 1.482 | 4/4 |
+| transition | 67.929 → 67.912 | 0.5684 → 0.5700 | 0.4516 → 0.4613 | 0.8010 → 0.8498 | Second-shot subject | 1.619 → 1.598 | 4/4 |
+
+Face cosine uses common detections and market cosine compares full images.
+The full-clip means mix both shots. Warp MAE excludes the frame pair across
+the cut. Reviewed events follow the four criteria in each preset. The
+subject already holds the mug in the opening frame of the person clip.
+Rider and pedestrian overlap is inconclusive in the market clip. The pair
+shows the cyclist passing behind the subject. The transition shows a mug,
+an edit, forward motion and street landmarks. Feet remain outside the
+frame. Neither event counts nor RAFT scores establish physical accuracy.
+
+| Frames | Detected faces | Face cosine | Face P05 | Market cosine | Mean landmark cosine |
+|---|---:|---:|---:|---:|---:|
+| 1–50 | 50/50 | 0.6289 → 0.6295 | 0.3224 → 0.3338 | 0.0594 → 0.0673 | 0.0404 → 0.0494 |
+| 39–50 | 12/12 | 0.7904 → 0.7881 | 0.7841 → 0.7776 | 0.0643 → 0.0798 | 0.0451 → 0.0517 |
+| 51–62 | 12/12 | 0.5380 → 0.5545 | 0.4996 → 0.5248 | 0.7404 → 0.7421 | 0.4287 → 0.4324 |
+| 51–124 | 74/74 | 0.5275 → 0.5297 | 0.4921 → 0.4781 | 0.7167 → 0.7276 | 0.4656 → 0.4503 |
+
+On seed 48, the second-shot tracked face SSIM was
+0.8582 → 0.9458 over all 74 control detections. SSIM improved on 68 frames
+and face reference cosine improved on 39. Matching the control can
+reflect head position and orientation as well as appearance.
+The largest improvement in face reference similarity was in the first
+half second after the cut. Face P05 and the mean similarity across
+the three landmark crops declined. The change in mean MUSIQ was small.
+
+Three preliminary 7 GiB runs on seed 48 compared replay on steps
+8/10/12, replay only on 10/12, and letting later groups reuse at less
+than 90% of their drift threshold. The first gave the highest tracked
+face SSIM and early face cosine. The second had better fixed-region
+SSIM but lower face and street similarity than baseline. The third had
+higher full-shot face and street similarity but lower tracked fidelity
+than the first. Seed 48 was used for tuning. These results cover a
+single hard edit between a cafe and a market.
+
+
+### Additional seed
+
+We repeated the same prompt and references at
+7 GiB with seed 49. Only the transition seed in the two isolated
+copies of `cases.json` changed. This check is excluded from the
+three-profile means. The second shot started at decoded frame 73
+in all three versions. The protected steps 8, 10 and 12
+located the edit at latent index 21. With the original quota of
+1,944 video rows, tracked face SSIM fell from 0.9225 to 0.8490.
+This prompted the short-shot change, so seed 49 became part of
+development. Updating the whole new shot only on step 8 yielded
+0.9224. The final policy uses 2,448 rows on each selective pass,
+covering the full second shot and one preceding latent. The control supplied 52 face boxes out of 52 frames.
+
+| Second-shot measure | Baseline → protected |
+|---|---:|
+| Subject SSIM | 0.9088 → 0.9266 |
+| Tracked face SSIM | 0.9225 → 0.9435 |
+| Face cosine, first half second | 0.5123 → 0.5227 |
+| Face cosine, entire second shot | 0.5020 → 0.4998 |
+| Market cosine | 0.6223 → 0.6173 |
+| Landmark mean | 0.5984 → 0.5842 |
+
+On this later edit, face fidelity to the no-reuse control and early
+face similarity to the reference increased. Mean face, market and
+landmark similarities across the second shot decreased. Both seeds
+were used for development. A gain on other shots is uncertain.
+
+After adding short-shot coverage we reran the original seed 48 transition
+on all three profiles. Every MP4 and group decision matched the primary
+measurement. The table retains the original batch timings. The other
+three cases never entered the modified selection branch.

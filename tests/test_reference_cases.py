@@ -296,3 +296,28 @@ def test_matched_transition_control_checks_profile_and_optimization_policy():
         invalid["options"][key] = value
         with pytest.raises(ValueError):
             guard.check_inputs([profiles[0], invalid, profiles[2]], "transition", "test")
+
+
+def test_no_reuse_face_boxes_exclude_missing_detections_and_stale_inputs():
+    import guard
+
+    ref = {"file": "full.mp4", "sha256": "control"}
+    rectangles = [[0, 0, 22, 12], [2, 2, 6, 6], None, [0, 0, 4, 4]]
+    quality = {
+        "case": "transition",
+        "runs": [{"file": ref["file"], "frames": 4, "face_boxes": rectangles}],
+        "transition": {"runs": [ref]},
+    }
+    track = guard.control_track(quality, ref, (2, 4))
+    assert track == [(2, rectangles[1]), (4, rectangles[3])]
+    frames = torch.zeros(4, 3, 12, 22)
+    frames[1, :, 2:6, 2:6] = 1
+    frames[3, :, :4, :4] = 2
+    crops = guard.face_crops(frames, track)
+    assert crops.shape == (2, 3, 64, 64)
+    assert crops.mean((1, 2, 3)).tolist() == [1.0, 2.0]
+    with pytest.raises(ValueError, match="matching"):
+        guard.control_track(quality, ref | {"sha256": "different"}, (2, 4))
+    rectangles[1] = [-1, 0, 12, 14]
+    with pytest.raises(ValueError, match="face box"):
+        guard.control_track(quality, ref, (2, 4))

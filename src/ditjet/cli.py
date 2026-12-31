@@ -76,6 +76,11 @@ def main(argv=None):
             )
     p = commands.choices["generate"]
     p.add_argument(
+        "--transition-guard",
+        action="store_true",
+        help="Detect shot changes in RES 20 estimates and refresh post-cut video tokens",
+    )
+    p.add_argument(
         "--detail-guard",
         action="store_true",
         help="Protect small high-motion interactions in RES 20",
