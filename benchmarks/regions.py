@@ -51,11 +51,13 @@ def shared_faces(runs):
     }
 
 
-def largest_face(detections):
+def largest_face(detections, *, left_only=False):
     """Return a padded, square crop around the largest qualifying face."""
     if detections is None:
         return None
     keep = [row for row in detections if row[-1] >= THRESHOLD and min(row[2:4]) >= 32]
+    if left_only:
+        keep = [row for row in keep if row[0] + row[2] / 2 < 256]
     if not keep:
         return None
     x, y, w, h = max(keep, key=lambda row: row[2] * row[3])[:4]
@@ -70,10 +72,24 @@ def crop(rgb, box):
     return rgb[..., y:bottom, x:right]
 
 
+def sparring_scores(features, anchors):
+    """Cosine to each partner's opening crop and margin over the opposite role."""
+    similarity = features @ anchors.T
+    woman, man = similarity[:, 0, 0], similarity[:, 1, 1]
+    left = woman - similarity[:, 0, 1]
+    right = man - similarity[:, 1, 0]
+    return {
+        "fighter_left": woman.tolist(),
+        "fighter_right": man.tolist(),
+        "role_margin": torch.minimum(left, right).tolist(),
+        "roles_preserved": ((left > 0) & (right > 0)).float().tolist(),
+    }
+
+
 class RegionScorer:
     """Use one DINOv2 model for full references, face crops and scene landmarks."""
 
-    def __init__(self, paths, encode, device, yunet):
+    def __init__(self, paths, encode, device, yunet, *, sparring=False):
         from PIL import Image
         from torchvision.transforms import functional as tv
 
@@ -81,6 +97,8 @@ class RegionScorer:
         self.targets = {}
         self.meta = {"images": [], "landmarks": {}}
         self.detector = None
+        self.sparring = False
+        self.anchors = None
         for path in paths:
             with Image.open(path) as image:
                 rgb = tv.pil_to_tensor(image.convert("RGB"))[None].to(device)
@@ -113,9 +131,22 @@ class RegionScorer:
                 }
                 self.targets["face"] = encode(crop(rgb, boxes[0]))
 
+        # The reference picture is a solo portrait. Apply the left-side
+        # rule only when scoring the staged two-person shot.
+        if sparring:
+            self.sparring = True
+            self.meta["sparring"] = {
+                "anchor": "first frame of baseline",
+                "left": [0, 0, 256, 288],
+                "right": [256, 0, 512, 288],
+                "subject_face": "left",
+            }
+
     def faces(self, rgb):
         bgr = rgb.permute(0, 2, 3, 1).flip(-1).contiguous().cpu().numpy()
-        return [largest_face(self.detector.detect(frame)[1]) for frame in bgr]
+        return [
+            largest_face(self.detector.detect(frame)[1], left_only=self.sparring) for frame in bgr
+        ]
 
     def __call__(self, rgb):
         from torchvision.transforms import InterpolationMode
@@ -129,6 +160,14 @@ class RegionScorer:
 
         full = self.encode(rgb)
         scores = {key: cosine(full, key) for key in ("person", "market") if key in self.targets}
+        if self.sparring:
+            # Both clips use the same anchors. The camera and the two
+            # partners' sides are fixed in this particular exercise.
+            views = torch.stack((rgb[..., :256], rgb[..., 256:]), dim=1)
+            roles = self.encode(views.flatten(0, 1)).view(len(rgb), 2, -1)
+            if self.anchors is None:
+                self.anchors = roles[0].clone()
+            scores.update(sparring_scores(roles, self.anchors))
         for key, box in self.meta["landmarks"].items():
             scores[key] = cosine(self.encode(crop(rgb, box)), key)
         if self.detector is not None:

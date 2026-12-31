@@ -51,15 +51,21 @@ def detect_cut(clean, grid):
 class TransitionGuard:
     """Predict before recording the slab, confirm on the next clean estimate."""
 
-    def __init__(self, grid, info):
+    def __init__(self, grid, info, condition=None):
         self.grid = grid
+        # Sample only visual conditioning positions, even for mixed audio/video inputs.
+        self.reference = None
+        if condition is not None and condition.numel():
+            self.reference = condition[:: (condition.numel() + 511) // 512]
         self.steps = info["transition"] = {}
         self.cut = self.target = None
+        self.reused_groups = 0
 
     def observe(self, clean, target, *, predict):
         sample = detect_cut(clean, self.grid)
         key = str(target)
         self.cut = None
+        self.reused_groups = 0
         if predict:
             self.target = target
             self.steps[key] = {"prediction": sample}
@@ -83,14 +89,35 @@ class TransitionGuard:
     def predicted(self, target):
         return self.target == target and self.steps[str(target)]["prediction"]["index"] is not None
 
-    def select(self, current, previous, decision):
-        """Refresh the edit itself and a spatially ranked subset in the new shot.
+    def stable(self, target):
+        """Reuse only between two protected layout/detail passes on a settled edit."""
+        if target != 10:
+            return False
+        prior = self.steps.get(str(target - 2))
+        current = self.steps.get(str(target))
+        if not prior or not current or prior.get("cut") is None:
+            return False
+        # The normal detector tolerates a one-frame shift and records
+        # the earlier index. Require exact agreement for skipping work.
+        return all(
+            sample["index"] == prior["cut"]
+            for step in (prior, current)
+            for sample in (step["prediction"], step.get("confirmation", step["prediction"]))
+        )
 
-        The old shot serves as a bank of subject features. Remove the spatial
-        mean per frame to downweight the new background. Aggregate across time
-        to retain features even when they are briefly occluded or turned away.
-        """
-        cut = self.cut
+    def allow_reuse(self, target, depth, distance, decision):
+        # Called only on a motion-gate hit. Never reuse a downstream
+        # residual after an earlier group had to refresh at this step.
+        if depth != self.reused_groups or not self.stable(target):
+            return False
+        # Retain the normal local and upstream vetoes. A marginal change
+        # at the layout group still needs an update.
+        if depth == 0 and max(distance, decision["local_l1"]) > 0.9 * decision["limit"]:
+            return False
+        self.reused_groups += 1
+        return True
+
+    def _budget(self, cut):
         frames, h, w = self.grid
         area = h * w
         # Both sides of the edit and one following latent are always fresh.
@@ -101,6 +128,28 @@ class TransitionGuard:
         # discarding patches. A long shot retains the per-frame quota.
         half_budget = (frames * area // 2 - 3 * area) // n
         count = min(area, max((3 * area + 3) // 4, half_budget), capacity)
+        return first, stop, count
+
+    def fresh_span(self, target):
+        """Video rows certain to be overwritten if this prediction is confirmed."""
+        cut = self.steps[str(target)]["prediction"]["index"]
+        frames, h, w = self.grid
+        first, stop, count = self._budget(cut)
+        area = h * w
+        return cut, first * area, (frames if count == area else stop) * area
+
+    def select(self, current, previous, decision, packed=None):
+        """Refresh the edit itself and a spatially ranked subset in the new shot.
+
+        The old shot serves as a bank of subject features. Remove the spatial
+        mean per frame to downweight the new background. Aggregate across time
+        to retain features even when they are briefly occluded or turned away.
+        """
+        cut = self.cut
+        frames, h, w = self.grid
+        area = h * w
+        first, stop, count = self._budget(cut)
+        n = frames - stop
         if count <= 0:
             decision["fallback"] = "short transition"
             return None
@@ -119,6 +168,22 @@ class TransitionGuard:
         # quota so a single burst of motion cannot starve the later frames.
         halo = F.max_pool2d(affinity.view(n, 1, h, w), 3, 1, 1).view(n, area)
         score = affinity + halo + drift
+        if self.reference is not None:
+            # Match visual conditioning features as well as the outgoing
+            # shot. A static landmark can be present in the new shot only.
+            ref = packed[0, self.reference, ::64].float()
+            ref = F.normalize(ref - ref.mean(0), dim=-1)
+            matches = (post @ ref.T).amax(-1).clamp_min_(0)
+            score = score + matches + matches.mean(0)
+            decision["reference_probes"] = len(ref)
+            # Seed one winner per 2x2 tile before filling the remaining
+            # budget globally. Use original packed positions for attention.
+            if count >= ((h + 1) // 2) * ((w + 1) // 2):
+                _, winners = F.max_pool2d(
+                    score.view(n, 1, h, w), 2, 2, ceil_mode=True, return_indices=True
+                )
+                score.scatter_(1, winners.flatten(1), torch.inf)
+                decision["coverage_tiles"] = winners[0].numel()
         selected = score.topk(count, dim=1).indices
         rows = selected + torch.arange(stop, frames, device=current.device)[:, None] * area
         seam = torch.arange(first * area, stop * area, device=current.device)

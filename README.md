@@ -423,19 +423,32 @@ video grid. Two consecutive clean estimates must agree within one latent
 frame. At a confirmed cut, the first middle group can update the rows
 around the edit and a ranked subset of the new shot. If the boundary
 and the entire new shot fit in half the video rows, all of those rows
-are updated without ranking. For longer shots, the ranking uses
-similarity to first-shot patches, nearby matches and local feature drift.
-It needs no face detector, decoded video, prompt tags or manual cut time.
-Existing motion vetoes still force a fresh update. Expect extra computation
-and, with streamed weights, more PCIe traffic on cuts.
+are updated without ranking. For longer shots, the ranking combines
+similarity to first-shot patches, nearby matches and local feature drift
+with matches to up to 512 visual reference tokens. A persistent reference
+match gets a boost. When the quota allows, the selector keeps at least
+one patch per 2 × 2 tile in every remaining frame. Inference needs no
+face detector, decoded video, prompt tags or manual cut time.
+
+Passes 8 and 12 protect layout and detail. On pass 10 the middle groups
+can reuse residuals if all four estimates from passes 8 and 10 identify
+exactly the same edit. Both local and global drift in the first group
+must stay within 90% of its motion-adjusted limit. Each later group still
+checks motion and requires reuse all the way through the preceding groups.
+The INT8 cache skips rows guaranteed to be overwritten during replay.
+If the confirmed boundary differs from the planned one, the partial
+snapshot is discarded. Allocation still covers the worst case.
 
 The detector targets a single hard cut, with at least five latent frames
 per side and fifteen in total. Short shots, fades and multiple edits are
 outside the tested scope. Inspect `features.transition` in the denoising
 profile for predicted and confirmed zero-based latent positions, and
 `features.groups[].decisions` for actual query counts and dense fallbacks.
-The [transition benchmark](benchmarks/references/README.md#transition-aware-token-recomputation)
-reports decoded frame numbers separately.
+`features.tokens` records omitted rows, invalidated steps and the bytes
+saved by trimming each direction of the history transfer.
+The [three-seed comparison](benchmarks/references/README.md#reference-aware-transition-replay)
+reports decoded frame numbers, second-shot face and landmark scores,
+hand and occlusion fidelity, and a two-person sparring check.
 
 ### Sol INT8 video decoding
 

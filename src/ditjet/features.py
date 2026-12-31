@@ -59,9 +59,9 @@ class ResidualRange(nn.Module):
             stats["decisions"] = {}
         stats.update(hits=0, refreshes=0, hit_steps=[], relative_l1={}, bytes=delta.nbytes)
 
-    def _transition_rows(self, transition, video, previous, decision, args, kwargs):
+    def _transition_rows(self, transition, video, previous, decision, x, args, kwargs):
         """Return rows only for a protected reuse hit in the first group."""
-        if self.depth != 0 or not transition.selective(self.step):
+        if self.depth != 0 or not transition.selective(self.step) or transition.stable(self.step):
             return None
         cache = self.history.cache if self.history is not None else None
         if self.history is None or (cache is not None and not cache.matches(self.depth, self.step)):
@@ -69,7 +69,7 @@ class ResidualRange(nn.Module):
         elif kwargs or len(args) != 3:
             decision["fallback"] = "unsupported block arguments"
         else:
-            active = transition.select(video, previous, decision)
+            active = transition.select(video, previous, decision, x)
             if active is not None:
                 return active
         if cache is not None:
@@ -123,12 +123,14 @@ class ResidualRange(nn.Module):
                         decision["cut"] = transition.cut
                         # Do not weaken a motion veto. Propagate a freshly
                         # updated layout through the remaining layer groups.
-                        if hit:
+                        if hit and not transition.allow_reuse(
+                            step + 1, self.depth, distance, decision
+                        ):
                             decision["reason"] = "transition"
                             self.guard.upstream = 0.0
                             hit = False
                             active = self._transition_rows(
-                                transition, video, previous, decision, args, kwargs
+                                transition, video, previous, decision, x, args, kwargs
                             )
                             if active is not None:
                                 return self.history.recompute(self, x, args, active, decision)
@@ -192,6 +194,8 @@ class GuardedRanges(nn.Module):
                 transition.observe(first.guard.scheduler.previous, first.step + 2, predict=True)
             elif first.step in first.eligible:
                 transition.observe(first.guard.scheduler.previous, first.step + 1, predict=False)
+                if first.history is not None and first.history.cache is not None:
+                    first.history.cache.confirm(transition.cut)
         if first.step + 1 in first.eligible and first.history is not None:
             cache = first.history.cache
             if cache is not None:
@@ -263,7 +267,8 @@ def prepare_reuse(model, state, opts, stats, *, scheduler=None):
     if opts.transition_guard:
         from .transition import TransitionGuard
 
-        guard.transition = TransitionGuard(grid, info)
+        condition = state.get("video_indices")[: state.get("num_condition_video_rows", 0)]
+        guard.transition = TransitionGuard(grid, info, condition)
     # Multi-reference inputs retain their occlusion policy and halo.
     if (
         opts.detail_guard

@@ -48,7 +48,7 @@ def forecast(ranges, target, multi):
     transition = getattr(guard, "transition", None)
     if transition is not None and transition.predicted(target):
         # Correct post-cut rows before the first residual could be reused.
-        return 0 if transition.selective(target) else None
+        return 0 if transition.selective(target) and not transition.stable(target) else None
     last = len(ranges) - 1
     # Preserve the layout when combining references. Only the final group
     # may use local replay, and never on the first structural decision.
@@ -97,6 +97,9 @@ class ActivationCache:
         self.stream = self.slot = None
         self.prefetched = None
         self.prefix = None
+        self.cut = None
+        self.segments = None
+        self.payload = buffer.size(1)
         if not buffer.is_cuda and buffer.is_pinned():
             self.stream = torch.cuda.Stream()
             self.slot = torch.empty_like(buffer[0], device="cuda")
@@ -106,6 +109,10 @@ class ActivationCache:
             group_size=GROUP,
             saved_layers=0,
             planned_groups={},
+            omitted_rows={},
+            invalidated_steps=[],
+            omitted_h2d_bytes=0,
+            omitted_d2h_bytes=0,
             staging_bytes=self.slot.nbytes if self.slot is not None else 0,
             prefetched_layers=0,
             dense_fallbacks=0,
@@ -137,30 +144,69 @@ class ActivationCache:
         if self.depth is not None:
             self.stop = len(ranges[self.depth].layers)
 
+        self.cut = self.segments = None
+        self.payload = self.buffer.size(1)
+        transition = getattr(ranges[0].guard, "transition", None)
+        if self.depth == 0 and transition is not None and transition.predicted(target):
+            self.cut, lo, hi = transition.fresh_span(target)
+            rows = self.report["video_rows"]
+            stride, remainder = divmod(self.payload, rows)
+            if remainder or stride % (GROUP + 2) or not 0 <= lo < hi <= rows:
+                raise ValueError("Invalid activation history layout")
+            # Keep complete quantization groups on either side of the
+            # seam. Both segments travel as one contiguous DMA payload.
+            self.payload -= (hi - lo) * stride
+            self.segments = [(slice(0, lo), slice(0, lo * stride))]
+            if hi < rows:
+                self.segments.append((slice(hi, rows), slice(lo * stride, self.payload)))
+            self.report["omitted_rows"][str(target)] = hi - lo
+
+    def confirm(self, cut):
+        """A shifted or rejected cut cannot use a snapshot with a hole."""
+        if self.cut is not None and self.cut != cut:
+            self.depth = None
+            self.report["invalidated_steps"].append(self.target)
+
+    def _encode(self, video, packed):
+        if self.segments is None:
+            return encode(video, packed)
+        for rows, data in self.segments:
+            encode(video[rows], packed[data])
+
+    def _decode(self, packed, video):
+        if self.segments is None:
+            return decode(packed, video)
+        # TokenContext.restore immediately fills the omitted positions
+        # with fresh inputs, before any K or V projection can access them.
+        for rows, data in self.segments:
+            decode(packed[data], video[rows])
+
     def matches(self, depth, target):
         return self.depth == depth and self.target == target
 
     def capture(self, index, video):
         dest = self.buffer[index]
         if self.prefix is not None and index < len(self.prefix):
-            encode(video, self.prefix[index])
+            self._encode(video, self.prefix[index])
             self.report["prefix_captures"] += 1
         elif self.stream is None:
-            encode(video, dest)
+            self._encode(video, dest)
         else:
             current = torch.cuda.current_stream()
             current.wait_stream(self.stream)
-            encode(video, self.slot)
+            self._encode(video, self.slot)
             self.stream.wait_stream(current)
             with torch.cuda.stream(self.stream):
-                dest.copy_(self.slot, non_blocking=True)
-            self.report["d2h_bytes"] += dest.nbytes
+                dest[: self.payload].copy_(self.slot[: self.payload], non_blocking=True)
+            self.report["d2h_bytes"] += self.payload
+            self.report["omitted_d2h_bytes"] += dest.nbytes - self.payload
         self.report["saved_layers"] += 1
 
     def _enqueue(self, index):
         with torch.cuda.stream(self.stream):
-            self.slot.copy_(self.buffer[index], non_blocking=True)
-        self.report["h2d_bytes"] += self.slot.nbytes
+            self.slot[: self.payload].copy_(self.buffer[index, : self.payload], non_blocking=True)
+        self.report["h2d_bytes"] += self.payload
+        self.report["omitted_h2d_bytes"] += self.slot.nbytes - self.payload
         self.prefetched = index
 
     def restore(self, index, video):
@@ -168,11 +214,11 @@ class ActivationCache:
             if index + 1 == len(self.prefix) and index + 1 < self.stop:
                 self._enqueue(index + 1)
                 self.report["prefetched_layers"] += 1
-            decode(self.prefix[index], video)
+            self._decode(self.prefix[index], video)
             self.report["prefix_replays"] += 1
             return
         if self.stream is None:
-            decode(self.buffer[index], video)
+            self._decode(self.buffer[index], video)
             return
         if self.prefetched is None:
             self._enqueue(index)
@@ -180,7 +226,7 @@ class ActivationCache:
             raise RuntimeError("Out of order activation replay")
         current = torch.cuda.current_stream()
         current.wait_stream(self.stream)
-        decode(self.slot, video)
+        self._decode(self.slot, video)
         self.prefetched = None
         # Only fetch after the guard chose replay. Start the following copy
         # as soon as the decoder has consumed this slot, before K/V and FFN.

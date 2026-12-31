@@ -27,6 +27,18 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def check_history_traffic(info, unit):
+    """Reconcile both DMA directions independently, including discarded predictions."""
+    for direction, calls, prefix in (
+        ("d2h", "saved_layers", "prefix_captures"),
+        ("h2d", "partial_calls", "prefix_replays"),
+    ):
+        actual = info[f"{direction}_bytes"]
+        omitted = info.get(f"omitted_{direction}_bytes", 0)
+        assert actual >= 0 and omitted >= 0
+        assert actual + omitted == unit * (info[calls] - info[prefix])
+
+
 @torch.inference_mode()
 def run(args):
     device = torch.device("cuda", 0)
@@ -131,8 +143,7 @@ def run(args):
             assert info["partial_calls"] <= info["saved_layers"]
             unit = info["bytes"] // max(g["stop"] - g["first"] for g in reuse["groups"])
             if info["storage"] in ("pinned", "hybrid"):
-                assert info["d2h_bytes"] == unit * (info["saved_layers"] - info["prefix_captures"])
-                assert info["h2d_bytes"] == unit * (info["partial_calls"] - info["prefix_replays"])
+                check_history_traffic(info, unit)
     with profile.open("x") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
     print(recipe, report["elapsed_s"], report["media"])

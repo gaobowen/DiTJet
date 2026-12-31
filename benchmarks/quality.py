@@ -160,7 +160,7 @@ def score(paths, model, device, batch_size, ssim, reference=None, regions=None):
 
 
 def main():
-    from reference_cases import CASES, check_profile, images
+    from reference_cases import CASES, TRANSITIONS, check_profile, images
     from regions import YUNET, RegionScorer, shared_faces
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -192,7 +192,11 @@ def main():
         for path in paths:
             check_profile(args.case, json.loads(path.with_suffix(".json").read_text()))
         regions = RegionScorer(
-            images(args.case), dino_encoder(args.dino_dir, device), device, args.yunet
+            images(args.case),
+            dino_encoder(args.dino_dir, device),
+            device,
+            args.yunet,
+            sparring=args.case == "fight",
         )
     digest = reference_digest(args.reference_image, paths) if args.reference_image else None
     model = load_model(args.weights, device)
@@ -224,7 +228,7 @@ def main():
         }
         if "face" in regions.meta:
             result["shared_faces"] = shared_faces(runs)
-        if args.case == "transition":
+        if args.case in TRANSITIONS:
             from transition import compare
 
             result["transition"] = compare(paths, runs)

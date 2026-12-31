@@ -12,15 +12,19 @@ and a 512 px reference short edge.
 | `market` | [Market](market.png) | 46 | Pedalling, recession, walking and occlusion |
 | `pair` | [Woman](person.png), [market](market.png) | 47 | Approach, head turn, return of gaze and a cyclist passing behind her |
 | `transition` | [Woman](person.png), [market](market.png) | 48 | Same woman across a hard cut from the cafe to the rainy street |
+| `cut49`, `cut50` | [Woman](person.png), [market](market.png) | 49, 50 | Same hard-cut prompt and event checklist, different seeds |
+| `fight` | [Woman](person.png) | 51 | Two adult sparring partners, guard, block, counter and reset |
 
-See [joint scheduling](#joint-scheduling) for the four-case command and cut checks.
+See [reference-aware transition replay](#reference-aware-transition-replay)
+for the seven-case comparison and [joint scheduling](#joint-scheduling)
+for the earlier four-case setup.
 
 ## Reproduce one pair
 
 Run from the project root after installing DiTJet and the quality dependencies,
 preparing H3 and the MUSIQ, DINOv2 and RAFT files, and selecting one GPU as
-described in the [project README](../../README.md). The person, pair and transition
-diagnostics also require OpenCV with FaceDetectorYN and the
+described in the [project README](../../README.md). All cases except `market`
+also require OpenCV with FaceDetectorYN and the
 [YuNet detector](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet).
 The detector file is checked against the SHA-256 in the OpenCV Zoo LFS pointer.
 
@@ -1584,3 +1588,194 @@ After adding short-shot coverage we reran the original seed 48 transition
 on all three profiles. Every MP4 and group decision matched the primary
 measurement. The table retains the original batch timings. The other
 three cases never entered the modified selection branch.
+
+## Reference-aware transition replay
+
+Run the same H3 RES 20 settings with both implementations of
+`--transition-guard`. The baseline uses DiTJet `d546deb`. To reproduce it
+from an updated checkout, extract just its `src` under an empty directory
+and select that directory with `PYTHONPATH`. This keeps the new case
+definitions available to both versions. Keep the model directory, warm
+caches, Python environment and GPU fixed. Set `CUDA_VISIBLE_DEVICES` to
+the UUID of the assigned board before starting.
+
+```bash
+set -euo pipefail
+mkdir -p outputs
+base=$(mktemp -d)
+git archive d546deb src | tar -x -C "$base"
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+cases=(fight cut50 transition cut49 person market pair)
+common=(--recipe r2v --refmod-cache .ditjet/refmod --ref-kv-blocks 8
+  --ref-kv-interval 2 --text-quantization int4 --quantization mixed-int4
+  --int4-edge-blocks 4 --joint-kv --fast-ffn --fast-attention --compact-weights)
+reuse=(--feature-threshold 0.12 --motion-guard --token-recompute
+  --token-history int8 --detail-guard --transition-guard)
+for version in before after; do
+  source_dir=$PWD/src
+  if [[ $version == before ]]; then source_dir=$base/src; fi
+  for mode in 7g 14g open; do
+    for scene in "${cases[@]}"; do
+      prefix=outputs/p16-$scene
+      PYTHONPATH="$source_dir" python benchmarks/r2v.py "${common[@]}" \
+        "${reuse[@]}" --case "$scene" --vram-profile "$mode" \
+        --output "$prefix-$version-$mode.mp4"
+      if [[ $mode == 7g && $version == before ]]; then
+        PYTHONPATH="$source_dir" python benchmarks/r2v.py "${common[@]}" \
+          --case "$scene" --vram-profile 7g --output "$prefix-full-7g.mp4"
+      fi
+    done
+  done
+done
+```
+
+For each clip sample whole-board memory externally at 500 ms intervals.
+Store the corresponding `.gpu.csv` beside the profile for `compare.py`.
+Use the same seven matched controls if their model, prompt, reference
+digests and inference settings agree. The original run reused five
+verified controls and generated new ones for `fight` and `cut50`.
+
+```bash
+for scene in "${cases[@]}"; do
+  prefix=outputs/p16-$scene
+  for mode in 7g 14g open; do
+    python benchmarks/compare.py "$prefix"-{before,after}-"$mode".json
+  done
+  for version in before after; do
+    for mode in 14g open; do
+      cmp "$prefix-$version-7g.mp4" "$prefix-$version-$mode.mp4"
+    done
+  done
+  clips=("$prefix"-{before-7g,after-7g,before-14g,after-14g,before-open,after-open}.mp4)
+  control=$prefix-full-7g.mp4
+  extra=()
+  cut=()
+  track=()
+  if [[ $scene == transition || $scene == cut49 || $scene == cut50 ]]; then
+    extra=("$control")
+    cut=(--single-cut)
+    track=(--control-quality "$prefix-quality.json")
+  fi
+  python benchmarks/quality.py "${clips[@]}" "${extra[@]}" --case "$scene" \
+    --output "$prefix-quality.json"
+  python benchmarks/motion.py "${clips[@]}" "${cut[@]}" --output "$prefix-flow.json"
+  python benchmarks/guard.py --case "$scene" "${track[@]}" "$control" \
+    "${clips[0]}" "${clips[1]}" --output "$prefix-guard.json"
+done
+```
+
+If an MP4 differs across profiles, score that profile against its own
+matched control. Review the four event criteria for each unique output
+and use [the event scoring procedure](#reading-scores). Do not count
+the same clip as independent observations across memory settings.
+
+In the first middle group, the selector samples every 64th channel of
+up to 512 visual conditioning rows. Each post-cut patch gets the strongest
+nonnegative cosine to a centered reference patch and the temporal mean of
+this response at the same location. Both terms are added to the existing
+shot affinity, halo and local drift. One winner per 2 × 2 tile gets
+priority if the quota permits. The cap on query rows stays in place.
+A short second shot still receives contiguous coverage on selective steps.
+
+On pass 10, residual reuse requires stable predictions and confirmations
+on passes 8 and 10, a safety margin at the first motion gate, and
+successive hits at deeper gates. A veto prevents further skips on that
+pass. When the cache predicts stability it records no pass-10 history.
+If that prediction fails, the first group can refresh fully. On other
+selective passes it packs the retained INT8 row spans into one transfer
+per streamed layer. Every omitted position is overwritten before attention.
+A change in the effective cut invalidates the incomplete history.
+
+Seeds 48 and 49 guided development. Skipping passes 10 and 12 together
+saved 76 layer calls but lowered tracked face SSIM from 0.9458 to 0.8685
+on seed 48 and lowered second-shot face cosine from 0.4998 to 0.4947 on
+seed 49. The selected policy keeps pass 12. Seed 50 was reserved for
+evaluation after policy selection. All three use the same two images
+and the same prompt.
+
+The sparring case fixes the two adults on opposite sides. Each frame
+gets a DINOv2 cosine per half against the same side of the baseline's
+opening frame. The margin is the smaller of the two advantages over
+the opposite-side anchor. A frame passes if both advantages are positive.
+These crops include clothing and background. Only the woman has an input
+portrait. Her face is measured separately on the left, with missing
+detections reported. The fixed contact region covers x = 122–389 and
+y = 52–243 throughout the clip. Neither this appearance test nor optical
+flow validates a strike's force or anatomical correctness.
+
+### A100 results for reference-aware replay
+
+The table shows the three hard cuts with equal weight, using a single
+warm run per seed and configuration on physical A100 PCIe 40 GB board
+4, with PyTorch 2.10 and CUDA 12.8. Both builds used the same allocator
+limits of 6,528 MiB, 13,696 MiB and no limit. Times are seconds and
+payloads are GiB. Joint traffic combines initial resident upload,
+repeated main-stack uploads and both directions of activation history.
+It excludes text, AdaLN and VAE transfers. Each profile retained exactly
+the same placement, reference KV depth and adaptive chunk sizes.
+
+| Profile | Time | Denoising | Repeated uploads | History | Joint | Joint change |
+|---|---:|---:|---:|---:|---:|---:|
+| 7 GiB | 66.44 → 64.77 | 49.87 → 48.33 | 181.910 → 172.815 | 1.951 → 1.031 | 187.689 → 177.673 | −5.34% |
+| 14 GiB | 66.98 → 66.34 | 50.42 → 49.14 | 44.133 → 41.926 | 1.463 → 0.773 | 56.313 → 53.416 | −5.14% |
+| Open | 65.81 → 65.02 | 49.12 → 47.93 | 0 | 0 | 12.923 | 0% |
+
+Every hard cut took 1,000 → 962 block calls, including 36 → 24 selective
+calls. The mean query and FFN row count fell from 7,599,144 to 7,336,914.
+K and V retain full attention context. Across all seven cases the
+corresponding end-to-end times were 60.66 → 59.98, 61.01 → 61.16 and
+60.01 → 60.29 seconds. These small single-run differences do not establish
+a general speedup. Whole-board peaks sampled every 500 ms were unchanged
+at 7,013, 14,199 and 39,977 MiB. Sampling can miss short peaks.
+
+Each case and version produced byte-identical MP4s across profiles.
+The shared second-shot face masks cover every frame of the respective
+shots, including the no-reuse controls. The first frame of each video
+is frame 1. Face and landmark scores below are DINOv2 cosines against the
+input images. Tracked SSIM measures similarity to the no-reuse clip with
+its own face boxes applied to both outputs.
+
+| Seed | Frames | Face | Landmarks | Full market | Tracked SSIM | Subject SSIM |
+|---|---:|---:|---:|---:|---:|---:|
+| 48 | 51–124 | 0.5297 → 0.5338 | 0.4503 → 0.4614 | 0.7276 → 0.7139 | 0.9458 → 0.9323 | 0.8498 → 0.8647 |
+| 49 | 73–124 | 0.4998 → 0.5034 | 0.5842 → 0.5898 | 0.6173 → 0.6320 | 0.9435 → 0.9438 | 0.9266 → 0.9153 |
+| 50, held out | 28–124 | 0.5543 → 0.5617 | 0.3306 → 0.3409 | 0.6995 → 0.7001 | 0.9266 → 0.8534 | 0.8511 → 0.7965 |
+
+Average face and landmark similarity improved for all three seeds.
+Across seeds the fruit and flower crops improved, while the arch fell
+from 0.4573 to 0.4544. Full-clip MUSIQ averaged 69.066 → 69.045.
+RAFT warp MAE excluding edits changed from 1.885 → 1.897 in 8-bit units.
+On seed 50 the largest tracked SSIM drop occurred at frame 51, from
+0.8631 to 0.5377. The detected center was 4.74 pixels from the control.
+The closer match to the reference image came with a loss of local
+similarity to full computation. One held-out seed cannot establish
+generalization to other edits.
+
+For each of the four continuous shots, the two implementations produced
+identical video and audio bytes. The grip SSIM stayed at 0.9460, and the
+two-reference shoulder and cyclist overlap stayed at 0.9361. During
+sparring, an unconfirmed cut prediction on pass 10 led to a discarded
+snapshot. The 7 GiB run omitted 84,913,920 bytes of writes and did not
+read back that snapshot. Traffic checks account for canceled writes
+and reads independently, including any GPU-resident prefix.
+
+The sparring role test passed 124/124 frames. The mean opening-crop
+cosines were 0.8524 on the left and 0.8634 on the right. The minimum
+role margin was only 0.0043 at frame 86. YuNet missed the left face on
+frames 84 and 85. Its cosine on 122 detections was 0.3191. The contact
+region SSIM was 0.8504, full-clip MUSIQ 62.672 and warp MAE 1.639.
+The initial guard, block, counter and reset were visible at frames 1–9,
+9–29, 76–90 and 98–124 respectively. Overlapping hands during the counter
+make the depth ordering ambiguous in both versions.
+
+| Continuous case | MUSIQ | Local SSIM | RAFT warp MAE | Visible events |
+|---|---:|---:|---:|---:|
+| Woman with mug, tracked grip | 74.156 | 0.9460 | 0.716 | 3/4 |
+| Market, cyclist and walkers | 69.094 | 0.9310 | 1.229 | 3/4 |
+| Two references, shoulder occlusion | 69.166 | 0.9361 | 1.482 | 4/4 |
+| Sparring, contact area | 62.672 | 0.8504 | 1.639 | 4/4 |
+
+The initial grasp and the cyclist emerging after overlap in the single
+market shot could not be confirmed. Both versions showed all four
+scripted events on each cut seed. The approach was judged from upper
+body movement and the moving background. The feet were out of frame.

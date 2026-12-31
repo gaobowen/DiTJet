@@ -42,5 +42,16 @@
       "walk": "The woman moves toward the camera in the second shot",
       "street": "The arch and stalls are visible in the second shot"
     }
+  },
+  "fight": {
+    "seed": 51,
+    "images": ["person.png"],
+    "prompt": "A single continuous live-action medium shot of two adult martial artists sparring in a well-lit training studio with pale walls. On the left the woman from <Picture 1>, same black bob, ivory hair clip, teal shirt and orange jacket. On the right a tall adult man with short dark hair and a navy blue shirt. Waist-up view, both faces in three-quarter profile, both pairs of hands visible. The man throws a straight punch. The woman blocks it with her forearm, counters with a quick jab to his raised palm. They separate and return to guard. Keep the woman on the left and the man on the right, same outfits, stationary camera, real time. Light glove taps and footsteps.",
+    "events": {
+      "guard": "Two distinct partners face one another in guard",
+      "block": "Man extends a punch and woman intercepts it with her forearm",
+      "counter": "Woman counters towards the man's raised palm",
+      "reset": "Hands separate and both return to guard"
+    }
   }
 }

@@ -130,7 +130,7 @@ def test_cut_history_follows_only_selective_steps():
     clean[9:] *= -1
     guard = TransitionGuard(grid, {})
     ranges = [SimpleNamespace(guard=SimpleNamespace(transition=guard))]
-    for target, group in ((6, None), (8, 0), (10, 0), (12, 0), (14, None)):
+    for target, group in ((6, None), (8, 0), (10, None), (12, 0), (14, None)):
         guard.observe(clean.flatten(0, 2), target, predict=True)
         assert forecast(ranges, target, multi=True) == group
         guard.observe(clean.flatten(0, 2), target, predict=False)
@@ -154,6 +154,7 @@ def test_transition_replay_preserves_dense_veto_and_restores_bindings(compact):
     gate.transition = TransitionGuard(grid, info)
     stats = {
         "rows": 123,
+        "video_rows": 120,
         "query_rows": 0,
         "saved_query_rows": 0,
         "partial_calls": 0,
@@ -270,3 +271,129 @@ def test_replay_chunk_caps_queries_only():
     torch.testing.assert_close(actual, expected[:, selected])
     assert key == [10, 8] * 3
     assert query == [10, 8, 6, 6, 1, 10, 8]
+
+
+def test_stable_edit_requires_neighboring_observations_and_motion_margin():
+    grid = (30, 2, 3)
+    guard = TransitionGuard(grid, {})
+
+    def observe(start, end, step):
+        for cut, predict in ((start, True), (end, False)):
+            clean = torch.ones(*grid, 4)
+            clean[cut:] *= -1
+            guard.observe(clean.flatten(0, 2), step, predict=predict)
+
+    safe = {"limit": 0.1, "local_l1": 0.085}
+    observe(12, 12, 10)
+    assert not guard.stable(10)
+    observe(12, 12, 8)
+    observe(12, 12, 10)
+    assert not guard.allow_reuse(10, 0, 0.099, safe)
+    assert not guard.allow_reuse(10, 0, 0.07, {**safe, "local_l1": 0.099})
+    assert not guard.allow_reuse(8, 0, 0.07, safe)
+    assert not guard.allow_reuse(10, 1, 0.07, safe)
+    assert guard.allow_reuse(10, 0, 0.07, safe)
+    assert not guard.allow_reuse(12, 1, 0.07, safe)
+    assert not guard.allow_reuse(10, 2, 0.07, safe)
+    assert guard.allow_reuse(10, 1, 0.07, safe)
+    observe(12, 13, 10)
+    assert guard.cut == 12 and not guard.stable(10)
+    observe(13, 13, 10)
+    assert not guard.stable(10)
+
+
+def test_conditional_patches_cover_scene_tiles_without_picking_text_or_audio():
+    grid = (37, 8, 12)
+    guard = TransitionGuard(grid, {}, torch.arange(32, 64))
+    guard.cut = 14
+    torch.manual_seed(93)
+    video = torch.randn(37 * 96, 8)
+    packed = torch.randn(1, 120, 512)
+    decision = {}
+    selected = guard.select(video, video, decision, packed)
+    assert decision["coverage_tiles"] == 24
+    assert decision["reference_probes"] == 32
+    mask = torch.zeros(len(video), dtype=torch.bool)
+    mask[selected] = True
+    assert mask.view(*grid)[16:].reshape(-1, 4, 2, 6, 2).any((2, 4)).all()
+    assert selected.equal(selected.unique())
+    packed[:, :32] = float("nan")
+    packed[:, 64:] = float("nan")
+    assert selected.equal(guard.select(video, video, {}, packed))
+
+
+@pytest.mark.parametrize("cut", [14, 21])
+@pytest.mark.parametrize("place", ["cpu", "cuda", "pinned", "hybrid"])
+@torch.inference_mode()
+def test_only_copy_history_outside_guaranteed_refresh(cut, place):
+    from ditjet.history import ActivationCache, decode, encode
+
+    if place != "cpu" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    grid = (37, 3, 4)
+    rows, width, layers = 37 * 12, 256, 3
+    codec_bytes = encoded_bytes(rows * width)
+    pinned = place in ("pinned", "hybrid")
+    device = "cpu" if place == "cpu" else "cuda"
+    buffer = torch.empty(
+        layers,
+        codec_bytes,
+        dtype=torch.uint8,
+        device="cpu" if pinned else device,
+        pin_memory=pinned,
+    )
+    report = {"multi_reference": True, "video_rows": rows, "h2d_bytes": 0, "d2h_bytes": 0}
+    cache = ActivationCache(buffer, report)
+    if place == "hybrid":
+        assert cache.promote(codec_bytes) == codec_bytes
+    guard = TransitionGuard(grid, {})
+    group = SimpleNamespace(guard=SimpleNamespace(transition=guard), layers=range(layers))
+    clip = torch.ones(rows, 8)
+    clip[cut * 12 :] *= -1
+    guard.observe(clip, 8, predict=True)
+    cache.plan([group], 8)
+    x = torch.randn(layers, rows, width, dtype=torch.bfloat16, device=device)
+    reference = torch.empty_like(x)
+    for i in range(layers):
+        cache.capture(i, x[i])
+        buf = torch.empty(codec_bytes, dtype=torch.uint8, device=device)
+        encode(x[i], buf)
+        decode(buf, reference[i])
+    guard.observe(clip, 8, predict=False)
+    cache.confirm(guard.cut)
+    assert cache.matches(0, 8)
+    lo, hi = (cut - 1) * 12, ((cut + 2) * 12 if cut == 14 else rows)
+    assert report["omitted_rows"] == {"8": hi - lo}
+    result = torch.full_like(x, float("nan"))
+    for i in range(layers):
+        cache.restore(i, result[i])
+    assert torch.equal(reference[:, :lo], result[:, :lo])
+    assert torch.equal(reference[:, hi:], result[:, hi:])
+    assert torch.isnan(result[:, lo:hi]).all()
+    on_host = layers - int(place == "hybrid") if pinned else 0
+    moved = encoded_bytes((rows - hi + lo) * width) * on_host
+    assert report["h2d_bytes"] == report["d2h_bytes"] == moved
+    assert (
+        report["omitted_h2d_bytes"] == report["omitted_d2h_bytes"] == codec_bytes * on_host - moved
+    )
+    cache.confirm(cut - 1)
+    assert not cache.matches(0, 8)
+    assert report["invalidated_steps"] == [8]
+
+
+def test_unconfirmed_edit_discards_partial_cache():
+    from ditjet.history import ActivationCache
+
+    grid = (20, 2, 3)
+    report = {"multi_reference": True, "video_rows": 120}
+    cache = ActivationCache(torch.empty(1, encoded_bytes(120 * 128), dtype=torch.uint8), report)
+    guard = TransitionGuard(grid, {})
+    group = SimpleNamespace(guard=SimpleNamespace(transition=guard), layers=[None])
+    clean = torch.ones(120, 3)
+    clean[60:] *= -1
+    guard.observe(clean, 8, predict=True)
+    cache.plan([group], 8)
+    assert cache.matches(0, 8)
+    guard.observe(torch.ones_like(clean), 8, predict=False)
+    cache.confirm(guard.cut)
+    assert not cache.matches(0, 8)

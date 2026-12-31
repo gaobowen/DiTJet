@@ -13,6 +13,7 @@ FOCUS = {
     "person": ("hand_and_mug", (152, 74, 306, 286), (10, 115)),
     "market": ("rider_and_walkers", (172, 94, 340, 226), (1, 101)),
     "pair": ("shoulder_and_rider", (250, 70, 374, 188), (37, 108)),
+    "fight": ("guard_and_contact", (122, 52, 390, 244), (1, 124)),
     "transition": ("post_cut_subject", (174, 24, 338, 224), (51, 124)),
 }
 
@@ -98,6 +99,7 @@ def check_inputs(profiles, case, uuid):
     )
     adaptive = profiles[2]["options"].get("vram_profile") is not None
     matched = adaptive and profiles[1]["options"].get("vram_profile") is not None
+    protected = profiles[1]["options"].get("transition_guard", False)
     common = None
     for i, p in enumerate(profiles):
         check_profile(case, p)
@@ -108,8 +110,11 @@ def check_inputs(profiles, case, uuid):
         codec = opts.pop("token_history", "bf16" if selective else None)
         compact = opts.pop("compact_weights", False)
         detail = opts.pop("detail_guard", False)
-        if opts.pop("transition_guard", False) and not (i == 2 and history and selective):
-            raise ValueError("Expected transition protection only on the selective candidate")
+        transition = opts.pop("transition_guard", False)
+        if transition and not (i > 0 and history and selective):
+            raise ValueError("Transition protection requires selective recomputation")
+        if protected and i == 2 and not transition:
+            raise ValueError("Cannot disable baseline transition protection in the candidate")
         profile = opts.pop("vram_profile", None)
         if matched:
             if (
@@ -159,9 +164,11 @@ def check_inputs(profiles, case, uuid):
         common = fingerprint
 
 
-def control_track(quality, reference, span):
+def control_track(quality, reference, span, case="transition"):
     """Use the no-reuse clip's boxes for both versions, even when a face moves."""
-    if quality.get("case") != "transition":
+    from reference_cases import TRANSITIONS
+
+    if case not in TRANSITIONS or quality.get("case") != case:
         raise ValueError("Expected a transition quality report")
     for item, edit in zip(quality["runs"], quality["transition"]["runs"], strict=True):
         if (
@@ -205,6 +212,7 @@ def face_crops(rgb, track):
 def evaluate(videos, case, control_quality=None):
     from motion import decode
     from pyiqa.archs.ssim_arch import ssim
+    from reference_cases import TRANSITIONS
 
     if torch.cuda.device_count() != 1:
         raise RuntimeError("Expose just the generation GPU")
@@ -223,10 +231,11 @@ def evaluate(videos, case, control_quality=None):
             files.append(
                 {"file": path.name, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
             )
-    label, box, span = FOCUS[case]
+    region_key = "transition" if case in TRANSITIONS else case
+    label, box, span = FOCUS[region_key]
     ref = load(videos[0])
     excluded = set()
-    if case == "transition":
+    if case in TRANSITIONS:
         from transition import require_cut
 
         excluded = {require_cut(decode(path)) - 1 for path in videos}
@@ -235,9 +244,9 @@ def evaluate(videos, case, control_quality=None):
 
     track = None
     if control_quality is not None:
-        if case != "transition":
+        if case not in TRANSITIONS:
             raise ValueError("A control face track requires the transition case")
-        track = control_track(control_quality, files[0], span)
+        track = control_track(control_quality, files[0], span, case)
         if len(track) >= 2:
             target = face_crops(ref, track)
             gaps = {i for i in range(len(track) - 1) if track[i + 1][0] != track[i][0] + 1}
@@ -249,7 +258,9 @@ def evaluate(videos, case, control_quality=None):
             {
                 **info,
                 "whole": measurements(clip, ref, ssim, exclude=excluded),
-                "focus": measurements(region(clip, case, span), region(ref, case, span), ssim),
+                "focus": measurements(
+                    region(clip, region_key, span), region(ref, region_key, span), ssim
+                ),
             }
         )
         if track is not None:
@@ -275,8 +286,10 @@ def evaluate(videos, case, control_quality=None):
 
 
 if __name__ == "__main__":
+    from reference_cases import CASES
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=FOCUS, required=True)
+    parser.add_argument("--case", choices=CASES, required=True)
     parser.add_argument("full", type=Path)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)

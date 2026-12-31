@@ -321,3 +321,51 @@ def test_no_reuse_face_boxes_exclude_missing_detections_and_stale_inputs():
     rectangles[1] = [-1, 0, 12, 14]
     with pytest.raises(ValueError, match="face box"):
         guard.control_track(quality, ref, (2, 4))
+
+
+def test_new_transition_seeds_change_only_noise():
+    import guard
+    from reference_cases import CASES, TRANSITIONS
+
+    assert [CASES[k]["seed"] for k in TRANSITIONS] == [48, 49, 50]
+    for k in TRANSITIONS:
+        assert {**CASES[k], "seed": 48} == CASES["transition"]
+    with pytest.raises(ValueError, match="quality report"):
+        guard.control_track({"case": "cut49"}, {}, (1, 2), "cut50")
+
+
+def test_fight_compares_the_two_roles_and_never_substitutes_the_opponent():
+    import regions
+
+    left = [100, 20, 40, 40, 0.98]
+    right = [350, 25, 80, 80, 0.98]
+    assert regions.largest_face([right], left_only=True) is None
+    assert regions.largest_face([left, right], left_only=True) == regions.largest_face([left])
+    anchors = torch.eye(2)
+    swapped = anchors.flip(0)
+    mixed = torch.stack((anchors[0], anchors[0]))
+    features = torch.stack((anchors, swapped, mixed))
+    result = regions.sparring_scores(features, anchors)
+    assert result["roles_preserved"] == [1, 0, 0]
+    assert result["fighter_left"] == [1, 0, 1]
+    assert result["fighter_right"] == [1, 0, 0]
+    assert result["role_margin"] == [1, -1, -1]
+
+
+def test_trimmed_history_accounts_for_discarded_predictions():
+    from r2v import check_history_traffic
+
+    # Two captures, one replay, first layer resident on each pass.
+    info = {
+        "saved_layers": 6,
+        "partial_calls": 3,
+        "prefix_captures": 2,
+        "prefix_replays": 1,
+        "d2h_bytes": 400,
+        "h2d_bytes": 200,
+    }
+    check_history_traffic(info, 100)
+    info.update(d2h_bytes=280, omitted_d2h_bytes=120, h2d_bytes=160, omitted_h2d_bytes=40)
+    check_history_traffic(info, 100)
+    with pytest.raises(AssertionError):
+        check_history_traffic({**info, "d2h_bytes": 279, "h2d_bytes": 161}, 100)
