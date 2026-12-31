@@ -76,6 +76,12 @@ def main(argv=None):
             )
     p = commands.choices["generate"]
     p.add_argument(
+        "--face-guard",
+        type=Path,
+        metavar="YUNET",
+        help="Local YuNet ONNX for tracking a reference face after a cut (requires --transition-guard)",
+    )
+    p.add_argument(
         "--transition-guard",
         action="store_true",
         help="Detect shot changes in RES 20 estimates and refresh post-cut video tokens",

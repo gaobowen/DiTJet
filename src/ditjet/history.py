@@ -47,6 +47,8 @@ def forecast(ranges, target, multi):
     guard = ranges[0].guard
     transition = getattr(guard, "transition", None)
     if transition is not None and transition.predicted(target):
+        if transition.skip_layout_history(target):
+            return None
         # Correct post-cut rows before the first residual could be reused.
         return 0 if transition.selective(target) and not transition.stable(target) else None
     last = len(ranges) - 1

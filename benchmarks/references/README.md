@@ -12,10 +12,11 @@ and a 512 px reference short edge.
 | `market` | [Market](market.png) | 46 | Pedalling, recession, walking and occlusion |
 | `pair` | [Woman](person.png), [market](market.png) | 47 | Approach, head turn, return of gaze and a cyclist passing behind her |
 | `transition` | [Woman](person.png), [market](market.png) | 48 | Same woman across a hard cut from the cafe to the rainy street |
-| `cut49`, `cut50` | [Woman](person.png), [market](market.png) | 49, 50 | Same hard-cut prompt and event checklist, different seeds |
+| `cut49`, `cut50`, `cut52` | [Woman](person.png), [market](market.png) | 49, 50, 52 | Same hard-cut prompt and event checklist, different seeds |
 | `fight` | [Woman](person.png) | 51 | Two adult sparring partners, guard, block, counter and reset |
 
-See [reference-aware transition replay](#reference-aware-transition-replay)
+See [motion-compensated face protection](#motion-compensated-face-protection)
+for the eight-case run, [reference-aware transition replay](#reference-aware-transition-replay)
 for the seven-case comparison and [joint scheduling](#joint-scheduling)
 for the earlier four-case setup.
 
@@ -1592,10 +1593,9 @@ three cases never entered the modified selection branch.
 ## Reference-aware transition replay
 
 Run the same H3 RES 20 settings with both implementations of
-`--transition-guard`. The baseline uses DiTJet `d546deb`. To reproduce it
-from an updated checkout, extract just its `src` under an empty directory
-and select that directory with `PYTHONPATH`. This keeps the new case
-definitions available to both versions. Keep the model directory, warm
+`--transition-guard`. Use the benchmark driver from `c2680f4` with its
+own implementation and the `d546deb` baseline. This keeps the case
+definitions and options compatible with both versions. Keep the model directory, warm
 caches, Python environment and GPU fixed. Set `CUDA_VISIBLE_DEVICES` to
 the UUID of the assigned board before starting.
 
@@ -1604,6 +1604,8 @@ set -euo pipefail
 mkdir -p outputs
 base=$(mktemp -d)
 git archive d546deb src | tar -x -C "$base"
+candidate=$(mktemp -d)
+git archive c2680f4 src benchmarks | tar -x -C "$candidate"
 export PYTORCH_ALLOC_CONF=expandable_segments:True
 cases=(fight cut50 transition cut49 person market pair)
 common=(--recipe r2v --refmod-cache .ditjet/refmod --ref-kv-blocks 8
@@ -1612,16 +1614,16 @@ common=(--recipe r2v --refmod-cache .ditjet/refmod --ref-kv-blocks 8
 reuse=(--feature-threshold 0.12 --motion-guard --token-recompute
   --token-history int8 --detail-guard --transition-guard)
 for version in before after; do
-  source_dir=$PWD/src
+  source_dir=$candidate/src
   if [[ $version == before ]]; then source_dir=$base/src; fi
   for mode in 7g 14g open; do
     for scene in "${cases[@]}"; do
       prefix=outputs/p16-$scene
-      PYTHONPATH="$source_dir" python benchmarks/r2v.py "${common[@]}" \
+      PYTHONPATH="$source_dir" python "$candidate/benchmarks/r2v.py" "${common[@]}" \
         "${reuse[@]}" --case "$scene" --vram-profile "$mode" \
         --output "$prefix-$version-$mode.mp4"
       if [[ $mode == 7g && $version == before ]]; then
-        PYTHONPATH="$source_dir" python benchmarks/r2v.py "${common[@]}" \
+        PYTHONPATH="$source_dir" python "$candidate/benchmarks/r2v.py" "${common[@]}" \
           --case "$scene" --vram-profile 7g --output "$prefix-full-7g.mp4"
       fi
     done
@@ -1779,3 +1781,191 @@ The initial grasp and the cyclist emerging after overlap in the single
 market shot could not be confirmed. Both versions showed all four
 scripted events on each cut seed. The approach was judged from upper
 body movement and the moving background. The feet were out of frame.
+
+## Motion-compensated face protection
+
+Use the [reference-aware replay recipe](#reference-aware-transition-replay)
+with the changes below. The baseline is `c2680f4`. Use the current
+case definitions for both runs so the new `cut52` case is available.
+The older options class has no `face_guard` field. For that checkout
+use its `benchmarks/r2v.py` and copy the current
+`benchmarks/reference_cases.py` into the extracted benchmark directory.
+
+```bash
+base=$(mktemp -d)
+git archive c2680f4 src benchmarks | tar -x -C "$base"
+cp benchmarks/reference_cases.py "$base/benchmarks/"
+cases=(fight cut50 transition cut49 person market pair cut52)
+model=models/quality/face_detection_yunet_2023mar.onnx
+# Reuse the common and reuse arrays from the preceding recipe.
+for version in before after; do
+  source_dir=$base/src
+  runner=$base/benchmarks/r2v.py
+  extra=()
+  if [[ $version == after ]]; then
+    source_dir=$PWD/src
+    runner=benchmarks/r2v.py
+    extra=(--face-guard "$model")
+  fi
+  for mode in 7g 14g open; do
+    for scene in "${cases[@]}"; do
+      prefix=outputs/p17-$scene
+      PYTHONPATH="$source_dir" python "$runner" "${common[@]}" "${reuse[@]}" \
+        "${extra[@]}" --case "$scene" --vram-profile "$mode" \
+        --output "$prefix-$version-$mode.mp4"
+      if [[ $mode == 7g && $version == before ]]; then
+        PYTHONPATH="$source_dir" python "$runner" "${common[@]}" \
+          --case "$scene" --vram-profile 7g --output "$prefix-full-7g.mp4"
+      fi
+    done
+  done
+done
+```
+
+For scoring, use the preceding recipe with `outputs/p17-` as the prefix.
+Add `--face-guard` to `benchmarks/compare.py` and include `cut52` in
+the single-cut branch. Keep both versions of `--transition-guard` enabled.
+Supply the same quality report with all six clips and the control to
+`guard.py --control-quality`. The new `face_drift` fields record distances
+from each detected box center to the control center in pixels on the
+common second-shot frames. Missing detections are excluded from both
+traces. Tracked SSIM still uses the control's box for all versions,
+including frames where a candidate detector misses the face.
+
+### How the guard works
+
+The optional guard uses the largest relative face area detected in any
+input image. It maps the rectangle onto that reference's VAE patch grid.
+Audio does not consume video positions. A video reference contributes
+to the row offsets but is never treated as a portrait. The model file
+is checked locally. The detector runs on demand and its result is
+request-local. Neither decoded output nor control clips enter inference.
+
+The policy activates on a confirmed edit if the motion risk reaches
+0.9, or if the second shot plus the preceding latent exceeds the
+two-thirds selective row cap and pass 6 confirmed the same cut.
+This extra check prevents a late prediction from forcing a layout
+refresh based on duration alone. On pass 8 the first middle
+group refreshes fully for such a face. For a long shot predicted at
+the same location as the previous confirmed cut, no pass-8 INT8 history
+is recorded. The normal pass-10 stability and motion tests still apply.
+Later selective passes retain the original query budget. If the
+protected rows and the spatial coverage requirement together exceed
+the quota, the group falls back to a full update.
+
+For each reused post-cut patch, the implementation compares normalized
+features against the preceding sampling pass. It fits a displacement
+along each of four spatial directions by least squares, capped at a
+quarter patch. The best direction must reduce squared feature error by
+more than 5%. The same interpolation map aligns both the cached post-AdaLN
+inputs used for K/V and the group residual. Interpolation stays within
+one latent frame. Only restored buffers change, and fresh queries are
+written last. A zero shift retains the original value.
+
+Two 5×5 regions take priority within that budget. A dense channel
+sample matches the centered reference face against each latent frame.
+The score combines local similarity, its temporal mean and a weak
+penalty for moving away from the reference center. A coarser sample
+keeps a second match without the position penalty. This second region
+may represent context or a displaced subject. Both use spatial and
+temporal smoothing. These are feature peaks, not measured face boxes.
+The profile records them as `face_track` and `context_peaks`, with
+`compensated_rows` and `inactive_post_rows` for the interpolation step.
+
+### A100 results
+
+All 48 timed generations used physical A100 PCIe 40 GB device 4, H3
+Ref2VA RES 20, 512 × 288, 124 frames at 24 fps. Each row below averages
+eight scenes with warm caches. Peak memory is the largest board reading
+at 500 ms intervals. The allocator caps were 6528 and 13696 MiB. The
+uncapped run saw the entire board. Each cell uses a single measurement.
+We reran all 24 guarded configurations after refining the duration
+trigger. Times here use the final run. Every final MP4 matched its
+original scored file byte for byte. We verified the file digests before
+reusing the scores.
+
+| Limit | Baseline → guarded, s | Time change | Peak MiB | History traffic GiB | Repeated weight loads GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 7 GiB | 60.66 → 60.98 | +0.53% | 7013 | 1.014 → 0.939 | 159.903 |
+| 14 GiB | 61.64 → 61.14 | −0.81% | 14199 | 0.806 → 0.750 | 37.939 |
+| Uncapped | 60.03 → 60.01 | −0.03% | 39977 | 0 | 0 |
+
+The mean differences are below 1%. Single-run timings do not establish
+a speedup. The same version produced identical MP4 files across memory
+limits. Seven of the eight cases also matched the baseline byte for
+byte. The change affected seed 50, whose second shot starts at frame 28.
+
+| Seed 50 metric | Baseline | Guarded |
+| --- | ---: | ---: |
+| Second-shot tracked face SSIM | 0.85340 | 0.94744 |
+| Face SSIM, fifth percentile | 0.55512 | 0.87051 |
+| Face center distance to control, mean px | 1.368 | 0.944 |
+| Face center distance to control, maximum px | 4.743 | 2.550 |
+| Second-shot subject SSIM | 0.79649 | 0.90991 |
+| Reference face cosine, all 97 post-cut frames | 0.56165 | 0.56465 |
+| Reference face cosine, first 12 post-cut frames | 0.57692 | 0.55543 |
+| Landmark cosine, mean of three regions | 0.34091 | 0.34188 |
+| Whole market reference cosine after cut | 0.70007 | 0.70288 |
+| MUSIQ, entire clip | 69.374 | 69.383 |
+| RAFT warp MAE without cut, 8-bit | 2.230 | 2.191 |
+| Flow acceleration without cut, px/frame² | 1.013 | 0.979 |
+
+Tracked SSIM improved on 95 of 97 frames. At frame 51 it rose from
+0.538 to 0.866. The largest decline was at frame 106, from 0.949 to
+0.929. Reference similarity decreased during the first half second.
+SSIM measures agreement with the same-seed no-reuse control and can
+improve even when similarity to the input portrait decreases.
+
+On seed 50 the first group recorded 12 layers of history instead of 24.
+Bidirectional history transfers fell from 1.195 to 0.598 GiB at 7 GiB
+and from 0.896 to 0.448 GiB at 14 GiB. Pass 10 still skipped 38 layers.
+Pass 12 refreshed 3348 of 5328 generated rows and applied motion
+compensation to 408 of the 972 reused rows in the second shot.
+
+The following exploratory 7 GiB runs all used seed 50 and the same
+pass-8 layout refresh. The last two columns measure reference similarity.
+
+| Pass 12 | Face SSIM | Subject SSIM | Face cosine | Landmark cosine |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline selection | 0.94871 | 0.91382 | 0.56472 | 0.33798 |
+| Compensation alone | 0.94885 | 0.91127 | 0.56260 | 0.33482 |
+| Both priority regions | 0.94765 | 0.91377 | 0.56512 | 0.34211 |
+| Both regions and compensation | 0.94744 | 0.90991 | 0.56465 | 0.34188 |
+
+The early refresh accounts for most of the SSIM recovery. With both
+priority regions active, interpolation raised the first 12 frames'
+tracked SSIM from 0.9609 to 0.9662 and the second-shot face cosine
+fifth percentile from 0.5204 to 0.5279. Several means declined slightly.
+These differences come from one development seed. The held-out seed 52
+kept its original output because the risk gate stayed closed.
+
+| Seed | First frame of shot two | Common detections | Tracked face SSIM | Face cosine | Landmark cosine |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 48 | 51 | 74/74 | 0.9323 | 0.5338 | 0.4614 |
+| 49 | 73 | 52/52 | 0.9438 | 0.5034 | 0.5898 |
+| 50 | 28 | 97/97 | 0.8534 → 0.9474 | 0.5617 → 0.5647 | 0.3409 → 0.3419 |
+| 52 | 58 | 67/67 | 0.9540 | 0.5461 | 0.3904 |
+| Mean over seeds | | | 0.9209 → 0.9444 | 0.5362 → 0.5370 | 0.4456 → 0.4459 |
+
+The tracked hand and mug handle retained 0.9460 SSIM. Shoulder
+occlusion in the two-reference clip stayed at 0.9361. The sparring
+contact region retained 0.8504. Both fighters stayed on their original
+sides for 124/124 frames. The left fighter's face was detected on
+122/124 frames, with misses on frames 84 and 85. The role margin at
+frame 86 was only 0.0043. Contact is ambiguous where hands overlap.
+These checks and RAFT measure visible motion and continuity. They
+cannot establish physical contact, force or anatomical accuracy.
+
+### Supplemental check for a late cut prediction
+
+We also tested seed 53 at 7 GiB after the initial comparison. Keep
+the same input images. In the transition prompt change the shot
+durations from 0–2 and 2–5 to 0–1 and 1–5 seconds and replace the
+last action of the first shot with “holds the yellow mug.” The street
+began at frame 30. Pass 6 did not yet confirm an edit. The initial
+duration-only trigger fired at pass 8 with motion risk 0.843. It
+lowered tracked face SSIM from 0.7358 to 0.7238 and increased mean
+center drift from 1.84 to 2.12 px. Requiring evidence at pass 6 for
+the duration trigger restored the exact baseline MP4, including face
+cosine 0.5634 and landmark cosine 0.2885. This diagnostic informed the
+final rule and is excluded from the eight-case means.

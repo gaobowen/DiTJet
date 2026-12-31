@@ -473,6 +473,12 @@ def generate(
     opts = options or Options()
     root, output = Path(model_dir).resolve(), Path(output).resolve()
     workflow = "ref2va" if references else "fl2va" if image or last_image else "t2va"
+    if opts.face_guard is not None:
+        from .compensation import check_detector
+
+        if workflow != "ref2va":
+            raise ValueError("Face protection requires Ref2VA references")
+        check_detector(opts.face_guard)
     if (opts.refmod_cache or opts.ref_kv_blocks) and workflow != "ref2va":
         raise ValueError("Reference caching requires Ref2VA references")
     if opts.refmod_cache and any(

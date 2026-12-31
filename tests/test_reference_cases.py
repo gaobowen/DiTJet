@@ -327,7 +327,7 @@ def test_new_transition_seeds_change_only_noise():
     import guard
     from reference_cases import CASES, TRANSITIONS
 
-    assert [CASES[k]["seed"] for k in TRANSITIONS] == [48, 49, 50]
+    assert [CASES[k]["seed"] for k in TRANSITIONS] == [48, 49, 50, 52]
     for k in TRANSITIONS:
         assert {**CASES[k], "seed": 48} == CASES["transition"]
     with pytest.raises(ValueError, match="quality report"):

@@ -63,6 +63,9 @@ class ResidualRange(nn.Module):
         """Return rows only for a protected reuse hit in the first group."""
         if self.depth != 0 or not transition.selective(self.step) or transition.stable(self.step):
             return None
+        if transition.refresh_layout(self.step):
+            decision["layout_refresh"] = True
+            return None
         cache = self.history.cache if self.history is not None else None
         if self.history is None or (cache is not None and not cache.matches(self.depth, self.step)):
             decision["fallback"] = "missing transition history"
@@ -121,6 +124,8 @@ class ResidualRange(nn.Module):
                     transition = getattr(self.guard, "transition", None)
                     if transition is not None and transition.cut is not None:
                         decision["cut"] = transition.cut
+                        if self.depth == 0:
+                            transition.assess(step + 1, self.guard.motion[str(step + 1)]["risk"])
                         # Do not weaken a motion veto. Propagate a freshly
                         # updated layout through the remaining layer groups.
                         if hit and not transition.allow_reuse(
@@ -133,7 +138,9 @@ class ResidualRange(nn.Module):
                                 transition, video, previous, decision, x, args, kwargs
                             )
                             if active is not None:
-                                return self.history.recompute(self, x, args, active, decision)
+                                return self.history.recompute(
+                                    self, x, args, active, decision, transport=transition.transport
+                                )
                     elif self.history is not None and decision["reason"] in ("local", "upstream"):
                         from .tokens import active_rows
 
@@ -269,6 +276,12 @@ def prepare_reuse(model, state, opts, stats, *, scheduler=None):
 
         condition = state.get("video_indices")[: state.get("num_condition_video_rows", 0)]
         guard.transition = TransitionGuard(grid, info, condition)
+        if opts.face_guard is not None and condition.numel():
+            from .compensation import reference_face
+
+            guard.transition.find_face = lambda: reference_face(
+                state, (ph, pw), condition, opts.face_guard
+            )
     # Multi-reference inputs retain their occlusion policy and halo.
     if (
         opts.detail_guard

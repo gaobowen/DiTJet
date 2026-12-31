@@ -7,8 +7,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().with_name("references")
 CASES = json.loads((ROOT / "cases.json").read_text())
 # Hold the references, prompt and event criteria fixed across edit seeds.
-TRANSITIONS = ("transition", "cut49", "cut50")
-for name, seed in zip(TRANSITIONS[1:], (49, 50), strict=True):
+TRANSITIONS = ("transition", "cut49", "cut50", "cut52")
+for name, seed in zip(TRANSITIONS[1:], (49, 50, 52), strict=True):
     CASES[name] = {**CASES["transition"], "seed": seed}
 
 CHECKSUMS = {

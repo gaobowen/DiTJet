@@ -19,6 +19,7 @@ def settings(
     transport=False,
     adaptive=False,
     transition=False,
+    face=False,
 ):
     inputs = report.get("input_sha256", [])
     if report["workflow"] != "t2va" and not inputs:
@@ -30,7 +31,10 @@ def settings(
         options.setdefault(key, False)
     options.setdefault("vram_profile", None)
     options.setdefault("transition_guard", False)
-    if transition:
+    options.setdefault("face_guard", None)
+    if face and (transition or not options["transition_guard"]):
+        raise ValueError("Compare face protection independently with transition protection on")
+    if transition or face:
         if any((p0, mixed, features, guard, tokens, history, transport, adaptive)):
             raise ValueError("Compare transition protection independently")
         if not (
@@ -40,7 +44,7 @@ def settings(
             and options.get("motion_guard")
         ):
             raise ValueError("Expected H3 RES 20 with selective recomputation")
-        options.pop("transition_guard")
+        options.pop("face_guard" if face else "transition_guard")
         stage = report["stages"]["denoise.denoise"]
         options["effective_kv"] = stage["plan"]["kv_blocks"]
         options["effective_qkv"] = stage["qkv_chunk"]
@@ -203,6 +207,7 @@ def summarize(path, report):
         "compact_weights": opts.get("compact_weights", False),
         "detail_guard": opts.get("detail_guard", False),
         "transition_guard": opts.get("transition_guard", False),
+        "face_guard": opts.get("face_guard"),
         "transport": denoise.get("compact_weights"),
         "motion_guard": opts.get("motion_guard", False),
         "fast_ffn": denoise.get("fast_ffn"),
@@ -267,6 +272,7 @@ def compare(
     transport=False,
     adaptive=False,
     transition=False,
+    face=False,
 ):
     reports = [json.loads(p.read_text()) for p in paths]
     flags = {
@@ -279,7 +285,13 @@ def compare(
         "transport": transport,
         "adaptive": adaptive,
         "transition": transition,
+        "face": face,
     }
+    if face and (
+        reports[0]["options"].get("face_guard")
+        or any(not r["options"].get("face_guard") for r in reports[1:])
+    ):
+        raise ValueError("Expected baseline then face-protected candidates")
     if transition and (
         reports[0]["options"].get("transition_guard")
         or any(not r["options"].get("transition_guard") for r in reports[1:])
@@ -362,6 +374,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Compare post-cut token recomputation at fixed motion and history settings",
     )
+    parser.add_argument(
+        "--face-guard",
+        action="store_true",
+        help="Compare motion-compensated face protection at fixed transition settings",
+    )
     args = parser.parse_args()
     print(
         json.dumps(
@@ -376,6 +393,7 @@ if __name__ == "__main__":
                 transport=args.transport,
                 adaptive=args.adaptive,
                 transition=args.transition_guard,
+                face=args.face_guard,
             ),
             indent=2,
         )

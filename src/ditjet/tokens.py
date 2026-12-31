@@ -38,6 +38,7 @@ class TokenContext:
         self.buffer = buffer
         self.prefix = prefix
         self.report = report
+        self.transport = None
         self.cache = None
         if compact:
             from .history import ActivationCache
@@ -82,16 +83,18 @@ class TokenContext:
         if self.cache is not None:
             full = states.new_empty((1, self.report["rows"], states.size(-1)))
             self.cache.restore(index, full[0, self.prefix :])
-            full.index_copy_(1, selected, states)
-            return full
-        src = self.buffer[index]
-        if self.copy_stream is None:
-            full = states.new_empty((1, self.prefix + src.size(0), src.size(1)))
         else:
-            torch.cuda.current_stream().wait_stream(self.copy_stream)
-            full = self.staging
-            self.report["h2d_bytes"] += src.nbytes
-        full[0, self.prefix :].copy_(src, non_blocking=True)
+            src = self.buffer[index]
+            if self.copy_stream is None:
+                full = states.new_empty((1, self.prefix + src.size(0), src.size(1)))
+            else:
+                torch.cuda.current_stream().wait_stream(self.copy_stream)
+                full = self.staging
+                self.report["h2d_bytes"] += src.nbytes
+            full[0, self.prefix :].copy_(src, non_blocking=True)
+        # Align the saved frame before fresh queries overwrite any source pixels.
+        if self.transport is not None:
+            self.transport.apply(full[0, self.prefix :])
         full.index_copy_(1, selected, states)
         return full
 
@@ -106,7 +109,7 @@ class TokenContext:
         finally:
             proc.context = None
 
-    def recompute(self, group, x, args, video, decision):
+    def recompute(self, group, x, args, video, decision, *, transport=None):
         # The H3 model passes the full time embedding, per-row AdaLN IDs and
         # original rotary angles positionally. The attention processor gathers
         # Q angles and keeps the original positions for every key.
@@ -121,10 +124,17 @@ class TokenContext:
         if cap is not None:
             limit = group.layers[0].attn.processor.chunk or cap
             decision["query_chunk"] = min(cap, limit, selected.numel())
-        for i, layer in enumerate(group.layers):
-            with self.bind(layer, group.offset + i, selected, query_cap=cap):
-                compact = layer(compact, temb, chosen_ids, angles)
+        self.transport = transport
+        try:
+            for i, layer in enumerate(group.layers):
+                with self.bind(layer, group.offset + i, selected, query_cap=cap):
+                    compact = layer(compact, temb, chosen_ids, angles)
+        finally:
+            self.transport = None
         result = x + group.delta
+        if transport is not None:
+            rows = transport.rows + self.prefix
+            result[0, rows] = x[0, rows] + transport.interpolate(group.delta[0, self.prefix :])
         result.index_copy_(1, selected, compact)
         n = len(group.layers)
         decision.update(query_rows=selected.numel(), video_rows=video.numel())

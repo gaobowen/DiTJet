@@ -450,6 +450,31 @@ The [three-seed comparison](benchmarks/references/README.md#reference-aware-tran
 reports decoded frame numbers, second-shot face and landmark scores,
 hand and occlusion fidelity, and a two-person sparring check.
 
+### Protecting a reference face after a cut
+
+For Ref2VA, add `--face-guard models/quality/face_detection_yunet_2023mar.onnx`
+to the transition settings above. The Python equivalent is
+`face_guard=Path("models/quality/face_detection_yunet_2023mar.onnx")`.
+Install the optional `face` extra for OpenCV and use the
+[verified YuNet file](benchmarks/references/README.md#reproduce-one-pair).
+DiTJet checks the local file before loading H3. No detector runs on
+generated frames during inference.
+
+This option targets cuts with strong motion and long second shots
+already confirmed at pass 6. It uses the largest face relative to its
+input image. Pass 8 can fully refresh the layout. Pass 10 retains
+the motion and stability checks. Selective updates prioritize an
+estimated face region and a second match elsewhere in the shot. Reused
+patches can interpolate between neighbors from the preceding sampling
+pass within the same latent frame. If the reference contains no detected
+face, the existing transition policy stays active. The option is off by
+default. Multi-person tracking and edits that move the subject far from
+the original framing remain difficult.
+
+See the [motion compensation benchmark](benchmarks/references/README.md#motion-compensated-face-protection)
+for matched results and the difference between reference similarity,
+center drift and fidelity to a full-compute control.
+
 ### Sol INT8 video decoding
 
 Select `--video-decoder sol-int8` independently of the denoiser. The

@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.12"]
+face = ["opencv-python-headless>=4.8"]
 quality = ["pyiqa==0.1.17"]
 
 [project.scripts]

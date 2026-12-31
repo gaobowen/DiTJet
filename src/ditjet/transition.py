@@ -57,11 +57,16 @@ class TransitionGuard:
         self.reference = None
         if condition is not None and condition.numel():
             self.reference = condition[:: (condition.numel() + 511) // 512]
+        self.find_face = None
+        self.face = None
+        self.transport = None
+        self.motion_cut = None
         self.steps = info["transition"] = {}
         self.cut = self.target = None
         self.reused_groups = 0
 
     def observe(self, clean, target, *, predict):
+        self.transport = None
         sample = detect_cut(clean, self.grid)
         key = str(target)
         self.cut = None
@@ -77,6 +82,8 @@ class TransitionGuard:
         a, b = step["prediction"]["index"], sample["index"]
         if a is not None and b is not None and abs(a - b) <= 1:
             self.cut = min(a, b)
+        if self.motion_cut != self.cut:
+            self.motion_cut = None
         step["cut"] = self.cut
         self.target = None
 
@@ -104,6 +111,46 @@ class TransitionGuard:
             for step in (prior, current)
             for sample in (step["prediction"], step.get("confirmation", step["prediction"]))
         )
+
+    def _face(self, target):
+        if self.find_face is not None:
+            self.face = self.find_face()
+            self.find_face = None
+            self.steps[str(target)]["face_probes"] = (
+                0 if self.face is None else self.face.rows.numel()
+            )
+        return self.face is not None
+
+    def confirmed_long_shot(self, cut):
+        # The selective query cap cannot cover this entire second shot.
+        # Duration alone is unreliable when the layout was unsettled at pass 6.
+        return (
+            cut is not None
+            and 3 * (self.grid[0] - cut + 1) > 2 * self.grid[0]
+            and self.steps.get("6", {}).get("cut") == cut
+        )
+
+    def skip_layout_history(self, target):
+        """Skip recording only when the previous confirmed edit supports the prediction."""
+        if target != 8:
+            return False
+        cut = self.steps[str(target)]["prediction"]["index"]
+        if self.confirmed_long_shot(cut) and self._face(target):
+            self.steps[str(target)]["skipped_layout_history"] = True
+            return True
+        return False
+
+    def assess(self, target, risk):
+        """Latch the risk for the same edit through its later detail update."""
+        if self.cut is None or not self.selective(target):
+            return
+        long_shot = self.confirmed_long_shot(self.cut)
+        if (long_shot or risk >= 0.9) and self._face(target):
+            self.motion_cut = self.cut
+            self.steps[str(target)]["face_trigger"] = "long shot" if long_shot else "high motion"
+
+    def refresh_layout(self, target):
+        return target == 8 and self.cut is not None and self.motion_cut == self.cut
 
     def allow_reuse(self, target, depth, distance, decision):
         # Called only on a motion-gate hit. Never reuse a downstream
@@ -184,8 +231,32 @@ class TransitionGuard:
                 )
                 score.scatter_(1, winners.flatten(1), torch.inf)
                 decision["coverage_tiles"] = winners[0].numel()
+        protected = self.face is not None and self.motion_cut == cut
+        if protected:
+            from .compensation import face_track, match
+
+            face = packed[0, self.face.rows, ::16].float() - packed[
+                0, self.reference, ::16
+            ].float().mean(0)
+            patches = packed[0, -n * area :, ::16].float().view(n, area, -1)
+            mask, track = face_track(patches, face, h, w, self.face.center)
+            # Preserve a second candidate without the position prior. This
+            # can cover a displaced subject or matching context in the shot.
+            coarse = packed[0, self.face.rows, ::64].float() - packed[
+                0, self.reference, ::64
+            ].float().mean(0)
+            context, peaks = face_track(features[stop:], coarse, h, w)
+            score.masked_fill_(mask | context, torch.inf)
+            decision["face_track"] = track.tolist()
+            decision["context_peaks"] = peaks.tolist()
+            # Do not drop face or spatial coverage rows on a very small grid.
+            if torch.isinf(score).sum(1).max().item() > count:
+                decision["fallback"] = "face coverage exceeds replay budget"
+                return None
         selected = score.topk(count, dim=1).indices
         rows = selected + torch.arange(stop, frames, device=current.device)[:, None] * area
+        if protected:
+            self.transport = match(features[stop:], old, h, w, rows, stop * area, decision)
         seam = torch.arange(first * area, stop * area, device=current.device)
         result = torch.cat((seam, rows.flatten().sort().values))
         return result

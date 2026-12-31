@@ -56,6 +56,7 @@ class Options:
     detail_guard: bool = False
     vram_profile: str | None = None
     transition_guard: bool = False
+    face_guard: Path | None = None
 
     @property
     def adaptive(self):
@@ -112,6 +113,8 @@ class Options:
             raise ValueError("Detail guard requires motion_guard")
         if self.transition_guard and not self.token_recompute:
             raise ValueError("Transition protection requires token_recompute")
+        if self.face_guard is not None and not self.transition_guard:
+            raise ValueError("Face protection requires transition_guard")
         if self.token_recompute and not self.motion_guard:
             raise ValueError("Token recomputation requires motion_guard")
         if self.token_recompute:

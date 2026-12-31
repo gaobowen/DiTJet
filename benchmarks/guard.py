@@ -3,7 +3,9 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
+from statistics import mean
 
 import torch
 
@@ -111,6 +113,9 @@ def check_inputs(profiles, case, uuid):
         compact = opts.pop("compact_weights", False)
         detail = opts.pop("detail_guard", False)
         transition = opts.pop("transition_guard", False)
+        face = opts.pop("face_guard", None)
+        if face is not None and not (i == 2 and transition and protected):
+            raise ValueError("Compare face protection against a transition-protected baseline")
         if transition and not (i > 0 and history and selective):
             raise ValueError("Transition protection requires selective recomputation")
         if protected and i == 2 and not transition:
@@ -208,6 +213,32 @@ def face_crops(rgb, track):
     )
 
 
+def center_drift(control, tracks):
+    """Compare detected centers on the common visible frames, in decoded pixels."""
+
+    def center(box):
+        x, y, right, bottom = box
+        return ((x + right) / 2, (y + bottom) / 2)
+
+    reference = dict(control)
+    others = [dict(track) for track in tracks]
+    frames = sorted(set(reference).intersection(*others))
+    runs = []
+    for track in others:
+        distances = [math.dist(center(track[f]), center(reference[f])) for f in frames]
+        peak = max(distances, default=None)
+        runs.append(
+            {
+                "frames": frames,
+                "per_frame_px": distances,
+                "mean_px": mean(distances) if distances else None,
+                "maximum_px": peak,
+                "peak_frame": frames[distances.index(peak)] if distances else None,
+            }
+        )
+    return runs
+
+
 @torch.inference_mode()
 def evaluate(videos, case, control_quality=None):
     from motion import decode
@@ -271,6 +302,13 @@ def evaluate(videos, case, control_quality=None):
             )
         if case == "person":
             runs[-1]["grip"] = measurements(grip_crop(clip), grip_crop(ref), ssim)
+    if track is not None:
+        # A legacy control-only quality file still supplies the fixed SSIM crops.
+        names = {item["file"] for item in control_quality["runs"]}
+        if all(item["file"] in names for item in files[1:]):
+            tracks = [control_track(control_quality, item, span, case) for item in files[1:]]
+            for run, drift in zip(runs, center_drift(track, tracks), strict=True):
+                run["face_drift"] = drift
     return {
         "post_face_track": track,
         "grip_xyxy": grip_boxes() if case == "person" else None,
