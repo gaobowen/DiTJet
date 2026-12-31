@@ -18,7 +18,9 @@ def score(flow, reviews):
         if spans.keys() != criteria.keys():
             raise ValueError(f"Review every event for {item['file']}")
         metrics = flow["by_sha256"][sha]
-        frames = 1 + len(metrics["speed_px"]["values"])
+        frames = (
+            1 + len(metrics["speed_px"]["values"]) + int(sha in flow.get("first_post_frames", {}))
+        )
         points = 0
         for name, span in spans.items():
             if span is None:

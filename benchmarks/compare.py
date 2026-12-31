@@ -133,6 +133,28 @@ def settings(
     }
 
 
+def joint_traffic(denoise):
+    """Account only for profiled main-stack weights and token history.
+
+    Count packed resident uploads once. BF16 expansion is device-local.
+    Copy events overlap computation, so their sum is not elapsed time.
+    """
+    if "resident_weight_bytes" not in denoise or "swap_h2d_bytes" not in denoise:
+        return None
+    tokens = denoise.get("features", {}).get("tokens", {})
+    initial = denoise["resident_weight_bytes"]
+    repeat = denoise["swap_h2d_bytes"]
+    reads = tokens.get("h2d_bytes", 0)
+    writes = tokens.get("d2h_bytes", 0)
+    return {
+        "initial_weight_bytes": initial,
+        "repeated_weight_bytes": repeat,
+        "history_h2d_bytes": reads,
+        "history_d2h_bytes": writes,
+        "total_bytes": initial + repeat + reads + writes,
+    }
+
+
 def summarize(path, report):
     stages = report["stages"]
     denoise = stages["denoise.denoise"]
@@ -168,6 +190,7 @@ def summarize(path, report):
         "fast_ffn": denoise.get("fast_ffn"),
         "fast_attention": denoise.get("fast_attention"),
         "block_calls": sum(s.get("calls", 0) for s in denoise["layers"]),
+        "joint_traffic": joint_traffic(denoise),
         "denoiser_swap_gib": denoise.get("swap_h2d_bytes", 0) / 2**30,
         "resident_weight_bytes": denoise.get("resident_weight_bytes"),
         "int4_ffn_blocks": denoise.get("int4_ffn_blocks"),

@@ -104,7 +104,7 @@ def decode(path):
 
 
 @torch.inference_mode()
-def analyze(model, rgb, device, batch_size):
+def analyze(model, rgb, device, batch_size, *, cut=None):
     if min(rgb.shape[-2:]) < 128 or any(v % 8 for v in rgb.shape[-2:]):
         raise ValueError("RAFT requires dimensions >=128 and divisible by 8")
     rgb = rgb.to(device).float().div_(255)
@@ -117,7 +117,15 @@ def analyze(model, rgb, device, batch_size):
         f, r = pairs.chunk(2)
         fw.append(f)
         bw.append(r)
-    metrics = measure(rgb, torch.cat(fw), torch.cat(bw))
+    fw, bw = torch.cat(fw), torch.cat(bw)
+    if cut is None:
+        metrics = measure(rgb, fw, bw)
+    else:
+        # Do not include a flow across an edit, or either acceleration
+        # triplet spanning it. Weight the two shots by valid sample count.
+        left = measure(rgb[:cut], fw[: cut - 1], bw[: cut - 1])
+        right = measure(rgb[cut:], fw[cut:], bw[cut:])
+        metrics = {name: torch.cat((left[name], right[name])) for name in left}
     result = {}
     for name, vals in metrics.items():
         if not torch.isfinite(vals).all():
@@ -128,6 +136,10 @@ def analyze(model, rgb, device, batch_size):
             "max_start_frame": int(vals.argmax().item()),
             "values": vals.tolist(),
         }
+        if cut is not None:
+            starts = [*range(len(left[name])), *range(cut, cut + len(right[name]))]
+            result[name]["start_frames"] = starts
+            result[name]["max_start_frame"] = starts[result[name]["max_start_frame"]]
     return result
 
 
@@ -137,18 +149,27 @@ def main():
     parser.add_argument("--weights", type=Path, default=Path("models/quality") / RAFT_FILE)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--batch-size", type=int, default=3)
+    parser.add_argument(
+        "--single-cut",
+        action="store_true",
+        help="Require one hard cut and exclude motion samples across it",
+    )
     args = parser.parse_args()
     if args.batch_size < 1 or torch.cuda.device_count() != 1:
         parser.error("Use a positive batch size and one visible GPU")
     if args.output.exists():
         raise FileExistsError(args.output)
     model = load_raft(args.weights, "cuda")
-    rows, unique = [], {}
+    rows, unique, cuts = [], {}, {}
     for path in args.videos:
         key = sha256(path)
         if key not in unique:
             frames = decode(path)
-            unique[key] = analyze(model, frames, "cuda", args.batch_size)
+            if args.single_cut:
+                from transition import require_cut
+
+                cuts[key] = require_cut(frames)
+            unique[key] = analyze(model, frames, "cuda", args.batch_size, cut=cuts.get(key))
         rows.append({"file": path.name, "sha256": key})
         print(path.name, {k: round(v["mean"], 5) for k, v in unique[key].items()}, flush=True)
     report = {
@@ -160,6 +181,8 @@ def main():
         "fps": 24,
         "flow_updates": 12,
     }
+    if cuts:
+        report["first_post_frames"] = {key: cut + 1 for key, cut in cuts.items()}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x") as f:
         json.dump(report, f, indent=2, allow_nan=False)

@@ -11,12 +11,15 @@ and a 512 px reference short edge.
 | `person` | [Woman with mug](person.png) | 45 | Grasp, lift, sip, return |
 | `market` | [Market](market.png) | 46 | Pedalling, recession, walking and occlusion |
 | `pair` | [Woman](person.png), [market](market.png) | 47 | Approach, head turn, return of gaze and a cyclist passing behind her |
+| `transition` | [Woman](person.png), [market](market.png) | 48 | Same woman across a hard cut from the cafe to the rainy street |
+
+See [joint scheduling](#joint-scheduling) for the four-case command and cut checks.
 
 ## Reproduce one pair
 
 Run from the project root after installing DiTJet and the quality dependencies,
 preparing H3 and the MUSIQ, DINOv2 and RAFT files, and selecting one GPU as
-described in the [project README](../../README.md). The person and pair
+described in the [project README](../../README.md). The person, pair and transition
 diagnostics also require OpenCV with FaceDetectorYN and the
 [YuNet detector](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet).
 The detector file is checked against the SHA-256 in the OpenCV Zoo LFS pointer.
@@ -1233,3 +1236,170 @@ with 38 resident layers and a sampled peak of 14,177 MiB.
 The 7 GiB pair completed in 60.34 s with 11 resident layers and a
 6,843 MiB peak. Both fixed-segment clips matched the corresponding
 baseline MP4s exactly.
+
+## Joint scheduling
+
+Use an isolated copy of commit `e724e7d` for the baseline and the same
+`benchmarks/references/cases.json` in both copies. The only added input
+in the baseline is the transition preset. Select a single GPU by UUID and
+use the same warm quantization and reference caches. Run the following
+in each checkout, changing `variant` to `after` in the updated checkout.
+All videos and profiles should end up under the same output directory.
+
+```bash
+export PYTORCH_ALLOC_CONF=expandable_segments:True HF_HUB_OFFLINE=1
+variant=before
+base=(--recipe r2v --refmod-cache .ditjet/p6/refmod --ref-kv-blocks 8
+      --ref-kv-interval 2 --text-quantization int4 --quantization mixed-int4
+      --int4-edge-blocks 4 --joint-kv --fast-ffn --fast-attention --compact-weights)
+reuse=(--feature-threshold 0.12 --motion-guard --token-recompute
+       --token-history int8 --detail-guard)
+for scene in person market pair transition; do
+  for mode in 7g 14g open; do
+    python benchmarks/r2v.py "${base[@]}" "${reuse[@]}" --case "$scene" \
+      --vram-profile "$mode" --output "outputs/p14-$scene-$variant-$mode.mp4"
+  done
+  if [[ $variant == before ]]; then
+    python benchmarks/r2v.py "${base[@]}" --case "$scene" --vram-profile 7g \
+      --output "outputs/p14-$scene-full-7g.mp4"
+  fi
+done
+```
+
+Use the updated benchmark tools for both versions. Compare the same
+profile with all options matched. Attach the 7 GiB no-reuse measurements
+to other profiles only after confirming their respective MP4 hashes match.
+
+```bash
+for scene in person market pair transition; do
+  clips=(outputs/p14-"$scene"-{before-7g,after-7g,before-14g,after-14g,before-open,after-open}.mp4)
+  for mode in 7g 14g open; do
+    python benchmarks/compare.py outputs/p14-"$scene"-{before,after}-"$mode".json
+  done
+  python benchmarks/quality.py "${clips[@]}" --case "$scene" \
+    --output "outputs/p14-$scene-quality.json"
+  cut=()
+  if [[ $scene == transition ]]; then cut=(--single-cut); fi
+  python benchmarks/motion.py "${clips[@]}" "${cut[@]}" \
+    --output "outputs/p14-$scene-flow.json"
+  python benchmarks/guard.py --case "$scene" "outputs/p14-$scene-full-7g.mp4" \
+    "${clips[0]}" "${clips[1]}" --output "outputs/p14-$scene-guard.json"
+done
+```
+
+In `compare.py`, `joint_traffic` sums the initial packed resident upload,
+all later main-stack weight uploads, and both directions of token history.
+It excludes text, AdaLN, VAE and other transfers. These counters describe
+payload sizes. CUDA copy events overlap compute and do not measure the
+time spent waiting for PCIe.
+
+For the transition case, `quality.py` looks for one frame-to-frame RGB
+mean absolute difference above or equal to the larger of 24/255 and four
+times the median. Each side needs at least 12 frames. The two adjacent
+12-frame mean images must differ by at least 75% of that threshold.
+An absent, ambiguous or too-short cut leaves post-cut scores unavailable.
+This is a hard-cut test for the two fixed shots. Check the frames as well.
+A flash, moving camera or unexpected scene can fool an RGB detector.
+
+The report includes similarity to the input face crop, both full images
+and three fixed market regions before and after the cut and in the two
+half-second windows next to it. Face scores use detected crops, include
+coverage and longest missing span, and provide a shared-frame comparison
+across clips. A different focal length can change these scores substantially.
+`motion.py --single-cut` excludes the affected frame pair and both overlapping
+triplets. Flow start indices are zero-based. Cut frames and reviewed events
+are one-based. For local SSIM, `guard.py` evaluates the central subject box
+on the common second shot and excludes cut pairs from the temporal error.
+
+### A100 PCIe results
+
+One run per version, profile and scene on physical GPU 4, an A100 PCIe
+40 GB with PyTorch 2.10 and CUDA 12.8. Values are baseline → updated.
+Four scenes contribute equally. The sampled whole-device peak is the
+maximum across the four clips at 500 ms intervals.
+
+| Profile | Time (s) | Denoising (s) | Repeated uploads (GiB) | Joint traffic (GiB) | Joint change | Repeated copy events (s) | Sampled peak (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 7 GiB | 57.95 → 57.53 | 41.29 → 41.33 | 154.32 → 150.25 | 159.16 → 155.34 | -2.40% | 13.52 → 13.19 | 7009 → 7013 |
+| 14 GiB | 58.62 → 58.05 | 41.60 → 41.77 | 45.99 → 35.49 | 56.21 → 47.25 | -15.95% | 4.01 → 3.13 | 14247 → 14193 |
+| Open | 57.30 → 57.40 | 40.72 → 40.88 | 0.00 → 0.00 | 12.92 → 12.92 | +0.00% | 0.00 → 0.00 | 39893 → 39893 |
+
+The 7 GiB and 14 GiB profiles kept more weights resident and reduced the
+transfer volume. Denoising time stayed within 0.5% of baseline. End-to-end
+differences under 1% in a single pass do not establish a speedup. At 14 GiB
+the additional history traffic averaged 0.92 GiB per clip. At 7 GiB the
+history stayed on the host, with one device staging buffer. With no cap,
+all 50 layers and the complete history fit in device memory.
+
+| Profile | Scene | Time (s) | Repeated uploads (GiB) | Resident layers | Device history capacity (layers) | Cached BF16 projections |
+|---|---|---:|---:|---:|---:|---:|
+| 7 GiB | person | 57.56 → 56.84 | 163.72 → 159.28 | 13 → 14 | 0 → 0 | 0 → 0 |
+| 7 GiB | market | 52.97 → 52.45 | 139.38 → 135.68 | 13 → 14 | 0 → 0 | 0 → 0 |
+| 7 GiB | pair | 60.32 → 59.14 | 152.42 → 148.47 | 12 → 13 | 0 → 0 | 0 → 0 |
+| 7 GiB | transition | 60.96 → 61.68 | 161.76 → 157.57 | 12 → 13 | 0 → 0 | 0 → 0 |
+| 14 GiB | person | 57.64 → 56.96 | 48.56 → 35.30 | 39 → 42 | 14 → 1 | 5 → 0 |
+| 14 GiB | market | 53.26 → 53.16 | 42.43 → 30.89 | 39 → 42 | 14 → 1 | 5 → 0 |
+| 14 GiB | pair | 60.63 → 59.79 | 45.13 → 36.78 | 39 → 41 | 14 → 3 | 3 → 1 |
+| 14 GiB | transition | 62.95 → 62.27 | 47.83 → 38.98 | 39 → 41 | 14 → 3 | 3 → 1 |
+| Open | person | 57.08 → 56.10 | 0.00 → 0.00 | 50 → 50 | 14 → 14 | 300 → 300 |
+| Open | market | 51.94 → 52.58 | 0.00 → 0.00 | 50 → 50 | 14 → 14 | 300 → 300 |
+| Open | pair | 59.04 → 59.25 | 0.00 → 0.00 | 50 → 50 | 14 → 14 | 300 → 300 |
+| Open | transition | 61.14 → 61.67 | 0.00 → 0.00 | 50 → 50 | 14 → 14 | 300 → 300 |
+
+The single partitioned GPU slot uses two alternating pinned CPU staging
+buffers, about 0.49 GiB total. A pilot prepacked the entire streamed
+set into pinned memory. At 7 GiB this took 69.29 s for the pair and
+62.22 s for the person. That strategy was discarded and both cases
+were rerun with the same code as the rest of the matrix.
+
+All six MP4s per scene were byte-identical, including audio. The group
+decisions, reference KV hits and selective row counts also matched.
+There were 24 measured generations and four new 7 GiB controls with
+cross-step reuse disabled.
+
+Scores shared by the six clips per scene follow. MUSIQ uses all frames.
+DINOv2 face cosine uses shared detections. Market cosine compares the
+entire frame to the second reference or the sole market reference.
+Local SSIM compares the specified region to the matching no-reuse clip.
+
+| Scene | MUSIQ | Face cosine | Market cosine | Local SSIM | Region | RAFT warp MAE (8-bit) | Reviewed events |
+|---|---:|---:|---:|---:|---|---:|---:|
+| person | 74.16 | 0.4980 | — | 0.9460 | 64 × 64 grip track | 0.716 | 3/4 |
+| market | 69.09 | — | 0.9362 | 0.9310 | Rider and walkers | 1.229 | 3/4 |
+| pair | 69.17 | 0.4061 | 0.7992 | 0.9361 | Shoulder and rider | 1.482 | 4/4 |
+| transition | 67.93 | 0.5684 | 0.4516 | 0.8010 | Second-shot subject | 1.619 | 4/4 |
+
+The edit falls between frames 50 and 51 in all six clips and the no-reuse
+control. The RGB jump was 51.71/255. The full-shot face and market scores
+above mix two scenes. These windowed scores separate the second reference
+from the original cafe background.
+
+| Frames | Face detections | Face cosine | Market cosine | Mean landmark cosine |
+|---|---:|---:|---:|---:|
+| 1–50 | 50/50 | 0.6289 | 0.0594 | 0.0404 |
+| 39–50 | 12/12 | 0.7904 | 0.0643 | 0.0451 |
+| 51–62 | 12/12 | 0.5380 | 0.7404 | 0.4287 |
+| 51–124 | 74/74 | 0.5275 | 0.7167 | 0.4656 |
+
+The person already holds the mug when the shot starts. In the market
+clip, the full overlap and separation of rider and walker was unclear.
+The pair clip shows the cyclist disappearing behind the subject and
+reappearing. The transition clip shows a held mug, the edit, forward
+motion and market landmarks. Feet are outside the frame. Event counts
+describe prompt completion. Flow consistency alone cannot validate
+physical realism.
+
+For an additional comparison, run the quality tool with the matching
+no-reuse control and the updated clip.
+
+```bash
+python benchmarks/quality.py outputs/p14-transition-{full,after}-7g.mp4 \
+  --case transition --output outputs/p14-transition-control.json
+```
+
+All 74 frames in the second shot had detections in both clips. With
+cross-step reuse disabled, second-shot face and market cosines were
+0.5303 and 0.7085. With reuse enabled, both builds scored 0.5275 and
+0.7167. The second-shot subject SSIM of 0.8010 shows measurable pixel
+drift relative to full recomputation. These observations cover one
+transition seed, one subject and two settings.

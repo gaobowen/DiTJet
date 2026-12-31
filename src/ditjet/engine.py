@@ -258,6 +258,7 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
         if key != "transformer_blocks":
             module.to(device)
     reuse = prepare_reuse(model, state, opts, stats, scheduler=pipe.scheduler)
+    context = reuse[1].ranges[0].history if opts.token_recompute else None
     placement = None
     if (
         opts.adaptive
@@ -282,6 +283,7 @@ def _denoise(pipe, block, state, model, device, opts, stats, scratch, name):
                 stats,
                 placement=placement,
                 reuse_span=reuse[0] if reuse else None,
+                history=context.cache if context else None,
             ),
             reuse_blocks(model, reuse),
         ):

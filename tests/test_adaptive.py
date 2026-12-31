@@ -218,3 +218,83 @@ def test_allocator_margin(monkeypatch, expandable):
     details = {} if expandable is None else {"expandable_segments": expandable}
     monkeypatch.setattr(torch.cuda.memory, "_snapshot", lambda: {"allocator_settings": details})
     assert allocator_margin() == (0 if expandable else 256 * MIB)
+
+
+def test_partitioned_pipeline_accounts_for_both_maxima_and_respects_kv():
+    from ditjet.adaptive import pipeline_plan
+    from ditjet.memory import plan_compact
+
+    front = [55, 44, 38, 42, 43, 40, 42, 47, 35, 55]
+    ff = [45, 51, 40, 36, 30, 42, 37, 60, 65, 45]
+    sizes = [a + b for a, b in zip(front, ff, strict=True)]
+    span = (2, 8)
+    savings = 0
+
+    def benefit(plan):
+        return sum(sizes[i] * (15 if 2 <= i < 8 else 20) for i in plan.resident_indices)
+
+    for budget in range(max(sizes), sum(sizes) + 100, 5):
+        base = plan_compact(sizes, budget, True, 3, 10, span)
+        plan = pipeline_plan(sizes, ff, base, span)
+        assert (plan.kv_blocks, plan.kv_bytes) == (base.kv_blocks, base.kv_bytes)
+        assert free_bytes(plan, sizes) >= 0 and benefit(plan) >= benefit(base)
+        if plan.ff_bytes:
+            assert plan.slots == 1
+            for i in set(range(len(sizes))) - set(plan.resident_indices):
+                assert front[i] <= plan.slot_bytes - plan.ff_bytes
+                assert ff[i] <= plan.ff_bytes
+            savings += benefit(plan) - benefit(base)
+    assert savings > 0
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@torch.inference_mode()
+@pytest.mark.parametrize("resident", [(0, 1, 7), (3, 5, 7)])
+def test_pipeline_handles_skipped_groups_and_rotating_staging(resident):
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head = nn.Linear(64, 32)
+            self.ff = nn.Linear(32, 64, bias=False)
+
+        def forward(self, x):
+            return x + self.ff(self.head(x))
+
+    layers = nn.ModuleList(Layer() for _ in range(8))
+    reference = copy.deepcopy(layers).cuda()
+    size = block_bytes(layers[0])
+    plan = Plan(3, 5, 1, size, 4 * size, resident, ff_bytes=block_bytes(layers[0].ff))
+    stats = {"adaptive": {}, "features": {"conditional_steps": [2, 4, 6]}}
+    schedule = [(), (2, 3), (), (4, 5, 6), (), (2, 3, 4, 5, 6), ()]
+    with stream_blocks(
+        layers, torch.device("cuda"), Options(), stats, placement=plan, reuse_span=(2, 4, 7)
+    ):
+        for omitted in schedule:
+            x = y = torch.randn(64, 64, device="cuda")
+            for i, layer in enumerate(layers):
+                if i not in omitted:
+                    x = layer(x)
+                    y = reference[i](y)
+            assert torch.equal(x, y)
+    assert stats["adaptive"]["weight_staging_bytes"] == 2 * size
+    for i, info in enumerate(stats["layers"]):
+        assert info["h2d_bytes"] == (
+            0 if i in resident else size * sum(i not in skips for skips in schedule)
+        )
+        assert all(p.is_cuda == (i in resident) for p in layers[i].parameters())
+        assert not layers[i].ff._forward_pre_hooks
+
+
+def test_joint_traffic_counts_packed_upload_and_both_history_directions_once():
+    traffic = run_path(str(Path(__file__).parents[1] / "benchmarks/compare.py"))["joint_traffic"]
+    assert traffic({}) is None
+    denoise = {
+        "resident_weight_bytes": 100,
+        "adaptive": {"resident_device_bytes": 125},
+        "swap_h2d_bytes": 250,
+        "features": {"tokens": {"h2d_bytes": 30, "d2h_bytes": 40}},
+    }
+    assert traffic(denoise)["total_bytes"] == 420
+    del denoise["features"]
+    assert traffic(denoise)["total_bytes"] == 350

@@ -512,10 +512,22 @@ PYTORCH_ALLOC_CONF=expandable_segments:True HF_HUB_OFFLINE=1 ditjet generate \
 - The single-pass text stack uses two streaming slots when prefetch and
   device memory permit. This avoids retaining text weights during the
   largest vision and text activations.
-- With joint KV planning, a complete INT8 history slab can stay on GPU while
-  some weights stream. The planner protects space for the reference cache,
-  swap slots and a substantial fraction of the DiT weights. On smaller
-  budgets, the pinned history path keeps one compressed staging slot on GPU.
+- With `--joint-kv --compact-weights` and prefetch, the H3 planner keeps
+  the negotiated reference KV depth and considers a single GPU buffer
+  split between pre-FFN weights and the FFN. Each partition can start its
+  next transfer once the current block has finished reading it. The planner
+  counts the two largest partitions separately, even when they belong to
+  different blocks. The unsplit path remains available.
+- When weights stream, the planner favors frequently used layers. It
+  reserves an INT8 history staging slot, uses spare memory to retain the
+  first layers of each predicted group and budgets BF16 expansions by
+  their net growth. Read `features.tokens.prefix_layers`, `prefix_captures`
+  and `prefix_replays` for GPU hits on a hybrid history. If everything
+  fits, the whole history stays on the GPU.
+- Two alternating page-locked CPU buffers serve all streamed layers.
+  Events protect each partition until DMA finishes reading it. The split
+  path has the same number of host staging buffers as the two-slot path.
+  See `adaptive.weight_staging_bytes` for the logical staging size.
 - Eligible resident projections expand once to BF16 during upload. Releasing
   the packed device allocation keeps only the extra BF16 bytes in the budget.
   Swapped matrices expire at the end of each block. The profile records
@@ -525,8 +537,10 @@ PYTORCH_ALLOC_CONF=expandable_segments:True HF_HUB_OFFLINE=1 ditjet generate \
   Every query still attends to all keys. In `stages.denoise.denoise`, inspect
   `adaptive`, `features.tokens` and `plan` for actual placement and chunk sizes.
 
-See the [three-profile comparison](benchmarks/references/README.md#adaptive-residency)
-for the matched cases and scores.
+See the [joint scheduling benchmark](benchmarks/references/README.md#joint-scheduling)
+for the three profiles, four scenes and post-cut reference scores.
+The [earlier profile benchmark](benchmarks/references/README.md#adaptive-residency)
+measures the initial adaptive placement and chunking changes.
 
 The engine maps checkpoint shards and loads components by stage. It releases
 the text encoder, runs the prompt projection and token refiner once, then

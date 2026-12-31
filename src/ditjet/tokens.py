@@ -176,7 +176,14 @@ def allocate_context(blocks, bounds, video, prompt, width, opts, info, state):
         sizes = [block_bytes(layer) for layer in blocks]
         budget = weight_budget(opts) - info["input_bytes"]
         host = sum(sizes) + kv + size > budget
-        if compact and opts.adaptive and opts.joint_kv:
+        # Joint compact streaming starts with just one GPU staging row.
+        # After placement, spend unclaimed space on a device history prefix.
+        if (
+            compact
+            and opts.adaptive
+            and opts.joint_kv
+            and not (opts.compact_weights and opts.prefetch)
+        ):
             from .adaptive import history_fits
 
             host = not history_fits(sizes, budget, size, kv, opts.prefetch)

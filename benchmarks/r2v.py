@@ -129,9 +129,9 @@ def run(args):
         if info.get("codec") == "int8":
             assert info["partial_calls"] <= info["saved_layers"]
             unit = info["bytes"] // max(g["stop"] - g["first"] for g in reuse["groups"])
-            if info["storage"] == "pinned":
-                assert info["d2h_bytes"] == unit * info["saved_layers"]
-                assert info["h2d_bytes"] == unit * info["partial_calls"]
+            if info["storage"] in ("pinned", "hybrid"):
+                assert info["d2h_bytes"] == unit * (info["saved_layers"] - info["prefix_captures"])
+                assert info["h2d_bytes"] == unit * (info["partial_calls"] - info["prefix_replays"])
     with profile.open("x") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
     print(recipe, report["elapsed_s"], report["media"])

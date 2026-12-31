@@ -60,6 +60,7 @@ class Plan:
     resident_indices: tuple[int, ...] | None = None
     kv_blocks: int = 0
     kv_bytes: int = 0
+    ff_bytes: int = 0  # FFN partition within a single pipelined slot
 
 
 def plan_blocks(sizes: list[int], budget: int, prefetch: bool) -> Plan:
@@ -229,21 +230,28 @@ def _record_peaks(report, device):
 
 
 class _Slot:
-    """One GPU buffer and, for async copies, one page-locked staging buffer."""
+    """A GPU buffer with event-protected staging for asynchronous transfers."""
 
-    def __init__(self, size, device, stream, *, staging=None):
+    def __init__(self, size, device, stream, *, staging=None, alternate=None):
         self.gpu = torch.empty(size, device=device, dtype=torch.uint8)
         self.host = staging
+        self.alternate = alternate
+        self.previous = None
         if stream and self.host is None:
             self.host = torch.empty(size, pin_memory=True, dtype=torch.uint8)
         self.stream = stream
         self.ready = None
         self.used = None
+        self.bindings = []
 
-    def load(self, block, stats):
+    def load(self, block, stats, *, tensors=None):
         # Do not refill pinned memory while DMA still reads it.
-        if self.ready is not None:
-            self.ready.synchronize()
+        pending = self.ready
+        if self.alternate is not None:
+            self.host, self.alternate = self.alternate, self.host
+            pending, self.previous = self.previous, self.ready
+        if pending is not None:
+            pending.synchronize()
         offset = 0
         self.bindings = []
         stream = self.stream or torch.cuda.current_stream()
@@ -254,14 +262,14 @@ class _Slot:
         with torch.cuda.stream(stream):
             if self.host is None:
                 start.record()
-            for mapping, name, tensor in _tensors(block):
+            for mapping, name, tensor in _tensors(block) if tensors is None else tensors:
                 view = self.gpu[offset : offset + tensor.nbytes].view(tensor.dtype).view_as(tensor)
-                if self.host is not None:
+                if self.host is None:
+                    view.copy_(tensor)
+                else:
                     self.host[offset : offset + tensor.nbytes].view(tensor.dtype).view_as(
                         tensor
                     ).copy_(tensor)
-                else:
-                    view.copy_(tensor)
                 self.bindings.append((mapping, name, tensor, view))
                 offset += _aligned(tensor)
             if self.host is not None:
@@ -286,6 +294,27 @@ class _Slot:
         for mapping, name, original, _ in self.bindings:
             mapping[name] = original
         self.bindings = []
+
+
+def _split_weights(block):
+    """Capture CPU bindings before either partition enters the GPU slot."""
+    ff = list(_tensors(block.ff))
+    keys = {(id(m), k) for m, k, _ in ff}
+    head = [item for item in _tensors(block) if (id(item[0]), item[1]) not in keys]
+    return head, ff
+
+
+def _slots(plan, device, stream):
+    if not plan.ff_bytes:
+        return [_Slot(plan.slot_bytes, device, stream) for _ in range(plan.slots)]
+    # Two alternating CPU areas per partition let the host prepare the
+    # next layer while DMA still reads this one. Only one GPU copy lives.
+    front = plan.slot_bytes - plan.ff_bytes
+    a, b = (torch.empty(plan.slot_bytes, pin_memory=True, dtype=torch.uint8) for _ in range(2))
+    return [
+        _Slot(front, device, stream, staging=a[:front], alternate=b[:front]),
+        _Slot(plan.ff_bytes, device, stream, staging=a[front:], alternate=b[front:]),
+    ]
 
 
 def _upload_residents(blocks, indices, sizes, device, report, expansions):
@@ -336,7 +365,7 @@ def _upload_residents(blocks, indices, sizes, device, report, expansions):
 
 @contextmanager
 def stream_blocks(
-    blocks, device, options, report, *, reserve=None, placement=None, reuse_span=None
+    blocks, device, options, report, *, reserve=None, placement=None, reuse_span=None, history=None
 ):
     """A stage owns its blocks. Resident modules are discarded at stage exit."""
     if device.type == "cpu":
@@ -348,19 +377,27 @@ def stream_blocks(
         plan = plan_blocks(sizes, weight_budget(options, reserve) - headroom, options.prefetch)
     else:
         plan = placement
-    stream = torch.cuda.Stream() if plan.slots == 2 else None
+    split = bool(plan.ff_bytes)
+    stream = torch.cuda.Stream() if plan.slots == 2 or split else None
     try:
-        slots = [_Slot(plan.slot_bytes, device, stream) for _ in range(plan.slots)]
+        slots = _slots(plan, device, stream)
     except RuntimeError as exc:
         if not stream or not any(x in str(exc).lower() for x in ("pin", "host", "memory")):
             raise
-        plan = plan_blocks(sizes, plan.budget - plan.kv_bytes, False)
+        from dataclasses import replace
+
+        split, stream = False, None
+        fallback = plan_blocks(sizes, plan.budget - plan.kv_bytes, False)
+        plan = replace(
+            fallback, budget=plan.budget, kv_bytes=plan.kv_bytes, kv_blocks=plan.kv_blocks
+        )
         slots = [_Slot(plan.slot_bytes, device, None)]
         report["fallback"] = "synchronous copy"
     report["plan"] = asdict(plan)
     resident = set(range(plan.resident) if plan.resident_indices is None else plan.resident_indices)
     swaps = [i for i in range(len(blocks)) if i not in resident]
     positions = {i: j for j, i in enumerate(swaps)}
+    parts = {i: _split_weights(blocks[i]) for i in swaps} if split else None
 
     def segment(i):
         if reuse_span is None:
@@ -371,7 +408,7 @@ def stream_blocks(
     # across boundaries. Keep the conservative path for arbitrary wrappers.
     conditional = report.get("features", {}).get("conditional_steps")
     guarded = set()
-    if plan.slots == 2:
+    if stream:
         for j, i in enumerate(swaps):
             predecessor = swaps[j - 1] if j else 0
             if i != 0 and segment(predecessor) == segment(i):
@@ -393,6 +430,11 @@ def stream_blocks(
             # Leave a contiguous replay-sized gap. A few cached projections
             # can otherwise force allocator retries during selective updates.
             spare = max(0, spare - features["input_bytes"] - tokens["staging_bytes"])
+            if split and history is not None:
+                # Admit one high-priority projection if it fits half of
+                # the remaining room. Spend whole rows on device history.
+                _, hot = expansion_plan(blocks, resident, spare // 2, reuse_span, first_only=True)
+                spare -= history.promote(spare - hot)
         expansions, _ = expansion_plan(blocks, resident, spare, reuse_span)
     uploaded = (
         placement is not None
@@ -405,34 +447,56 @@ def stream_blocks(
             expansions = {}
         growth = sum(block_bytes(blocks[i]) - sizes[i] for i in expansions)
         report["adaptive"].update(
+            weight_staging_bytes=(2 if split else plan.slots if stream else 0) * plan.slot_bytes,
             expanded_layers=sorted(expansions),
             expanded_projections=sum(map(len, expansions.values())),
             expansion_growth_bytes=growth,
             resident_device_bytes=report["resident_weight_bytes"] + growth,
         )
-    if plan.slots == 2:
+    if stream:
         stream.wait_stream(torch.cuda.current_stream())
     stats = [{"copies": [], "runs": [], "bytes": 0, "peak": 0, "extra": 0} for _ in blocks]
     handles = []
+
+    def load(i, part=None):
+        if part is None:
+            slots[positions[i] % plan.slots].load(blocks[i], stats[i])
+        else:
+            slots[part].load(blocks[i], stats[i], tensors=parts[i][part])
+
+    def load_block(i):
+        if split:
+            load(i, 0)
+            load(i, 1)
+        else:
+            load(i)
 
     def attach(i, block):
         layer = stats[i]
         index = positions.get(i, -1)
         slot = slots[index % plan.slots] if index >= 0 else None
+        nxt = swaps[index + 1] if 0 <= index < len(swaps) - 1 else None
+
+        def before_ff(module, args):
+            # H3 has already consumed both norms and attention. Overwrite
+            # only those bytes while the current FFN is still executing.
+            slot.release()
+            if nxt in preloaded:
+                load(nxt, 0)
+            slots[1].bind()
 
         def before(module, args):
             nonlocal preloaded
-            if i == 0 and conditional is not None and plan.slots == 2:
+            if i == 0 and conditional is not None and stream:
                 step = len(layer["runs"]) + 1
                 preloaded = guarded if step in conditional else dense
                 report["cross_group_prefetches"] += len(preloaded) - len(guarded)
             if slot:
                 if i not in preloaded:
-                    slot.load(module, layer)
+                    load_block(i)
                 slot.bind()
-                if index + 1 < len(swaps) and swaps[index + 1] in preloaded:
-                    nxt = swaps[index + 1]
-                    slots[(index + 1) % 2].load(blocks[nxt], stats[nxt])
+                if not split and nxt in preloaded:
+                    load(nxt)
             layer["entry"] = _record_peaks(report, device)["current"]
             torch.cuda.reset_peak_memory_stats(device)
             event = torch.cuda.Event(enable_timing=True)
@@ -445,12 +509,20 @@ def stream_blocks(
                 peak = _record_peaks(report, device)["peak"]
                 layer["peak"] = max(layer["peak"], peak)
                 layer["extra"] = max(layer["extra"], peak - layer["entry"])
-            if slot and getattr(slot, "bindings", None):
-                slot.release()
+            if slot and split and output is not None:
+                slots[1].release()
+                if nxt in preloaded:
+                    load(nxt, 1)
+            elif slot:
+                for active in slots if split else [slot]:
+                    if active.bindings:
+                        active.release()
             if i == 0 and slot is None and swaps and swaps[0] in preloaded and output is not None:
                 # Overlap the first upload with the resident prefix too.
-                slots[0].load(blocks[swaps[0]], stats[swaps[0]])
+                load_block(swaps[0])
 
+        if slot and split:
+            handles.append(block.ff.register_forward_pre_hook(before_ff))
         if slot is None and not uploaded:
             block.to(device)
         handles.append(block.register_forward_pre_hook(before))

@@ -97,12 +97,16 @@ def test_multi_reference_halo_preserves_temporal_support():
 
 
 @torch.inference_mode()
-def roundtrip(device, pin):
+def roundtrip(device, pin, prefix=0):
     shape = (3, encoded_bytes(13 * 128))
     buffer = torch.empty(shape, device="cpu" if pin else device, dtype=torch.uint8, pin_memory=pin)
     report = {"h2d_bytes": 0, "d2h_bytes": 0}
     cache = ActivationCache(buffer, report)
     cache.stop = 3
+    if prefix:
+        assert cache.promote(prefix * shape[1] + 10) == prefix * shape[1]
+        assert cache.promote(buffer.nbytes) == 0
+        assert report["storage"] == "hybrid"
     # Test the final partial Triton tile, zeros, outliers and overwritten snapshots.
     for n in range(3):
         x = torch.randn(3, 13, 128, device=device, dtype=torch.bfloat16)
@@ -122,9 +126,12 @@ def roundtrip(device, pin):
         err = (restored.float() - x.float()).abs().amax(-1)
         assert (err <= peaks * 0.0081).all()
     assert report["saved_layers"] == 9
-    assert report["h2d_bytes"] == (2 * buffer.nbytes if pin else 0)
-    assert report["d2h_bytes"] == (3 * buffer.nbytes if pin else 0)
-    assert report["prefetched_layers"] == (4 if pin else 0)
+    remaining = (3 - prefix) * shape[1] if pin else 0
+    assert report["h2d_bytes"] == 2 * remaining
+    assert report["d2h_bytes"] == 3 * remaining
+    assert report["prefix_captures"] == 3 * prefix
+    assert report["prefix_replays"] == 2 * prefix
+    assert report["prefetched_layers"] == (2 * (3 - max(1, prefix)) if pin else 0)
 
 
 def test_cpu_codec():
@@ -133,9 +140,9 @@ def test_cpu_codec():
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
-@pytest.mark.parametrize("pin", [True, False])
-def test_cuda_codec(pin):
-    roundtrip("cuda", pin)
+@pytest.mark.parametrize("pin,prefix", [(True, 0), (False, 0), (True, 1), (True, 2), (True, 3)])
+def test_cuda_codec(pin, prefix):
+    roundtrip("cuda", pin, prefix)
 
 
 @pytest.mark.cuda

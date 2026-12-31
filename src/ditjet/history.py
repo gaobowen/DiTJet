@@ -92,6 +92,7 @@ class ActivationCache:
         self.stop = 0
         self.stream = self.slot = None
         self.prefetched = None
+        self.prefix = None
         if not buffer.is_cuda and buffer.is_pinned():
             self.stream = torch.cuda.Stream()
             self.slot = torch.empty_like(buffer[0], device="cuda")
@@ -104,7 +105,26 @@ class ActivationCache:
             staging_bytes=self.slot.nbytes if self.slot is not None else 0,
             prefetched_layers=0,
             dense_fallbacks=0,
+            prefix_bytes=0,
+            prefix_layers=0,
+            prefix_captures=0,
+            prefix_replays=0,
         )
+
+    def promote(self, spare):
+        """Keep the first rows of every predicted group on device, before capture."""
+        if self.stream is None or self.prefix is not None or self.report["saved_layers"]:
+            return 0
+        layers = min(len(self.buffer), spare // self.slot.nbytes)
+        if layers <= 0:
+            return 0
+        try:
+            self.prefix = torch.empty_like(self.buffer[:layers], device=self.slot.device)
+        except torch.cuda.OutOfMemoryError:
+            self.report["prefix_fallback"] = "allocation failed"
+            return 0
+        self.report.update(storage="hybrid", prefix_bytes=self.prefix.nbytes, prefix_layers=layers)
+        return self.prefix.nbytes
 
     def plan(self, ranges, target):
         self.target = target
@@ -118,7 +138,10 @@ class ActivationCache:
 
     def capture(self, index, video):
         dest = self.buffer[index]
-        if self.stream is None:
+        if self.prefix is not None and index < len(self.prefix):
+            encode(video, self.prefix[index])
+            self.report["prefix_captures"] += 1
+        elif self.stream is None:
             encode(video, dest)
         else:
             current = torch.cuda.current_stream()
@@ -137,6 +160,13 @@ class ActivationCache:
         self.prefetched = index
 
     def restore(self, index, video):
+        if self.prefix is not None and index < len(self.prefix):
+            if index + 1 == len(self.prefix) and index + 1 < self.stop:
+                self._enqueue(index + 1)
+                self.report["prefetched_layers"] += 1
+            decode(self.prefix[index], video)
+            self.report["prefix_replays"] += 1
+            return
         if self.stream is None:
             decode(self.buffer[index], video)
             return

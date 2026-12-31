@@ -202,7 +202,7 @@ def configure_attention(blocks, state, opts, device, stats, plan):
 
         placement = place(budget)
         if opts.adaptive:
-            from .adaptive import allocator_margin, chunks, free_bytes
+            from .adaptive import allocator_margin, chunks, pipeline_plan
 
             weight_room = budget
             margin = allocator_margin() if placement.swapped else 0
@@ -227,24 +227,10 @@ def configure_attention(blocks, state, opts, device, stats, plan):
             for block in blocks:
                 block.ff.chunk = ffn
                 block.ff.adaptive = True
-            # On a partially resident 14 GiB stack leave room for some hot
-            # expanded weights. Protect the KV prefix and both DMA slots.
-            if (
-                opts.compact_weights
-                and opts.prefetch
-                and placement.swapped
-                and budget >= 8192 * MIB
-                and opts.int8_kernel in ("auto", "fused")
-                and free_bytes(placement, sizes) < 128 * MIB
-            ):
-                alt = place(budget - 128 * MIB)
-                if (alt.kv_blocks, alt.slots) == (
-                    placement.kv_blocks,
-                    placement.slots,
-                ) and alt.resident >= placement.resident - 1:
-                    from dataclasses import replace
-
-                    placement = replace(alt, budget=budget)
+            if opts.compact_weights and opts.prefetch and opts.joint_kv and placement.swapped:
+                placement = pipeline_plan(
+                    sizes, [block_bytes(b.ff) for b in blocks], placement, extra.get("span")
+                )
             stats["adaptive"] = {
                 "rows": rows,
                 "qkv_chunk": chunk,

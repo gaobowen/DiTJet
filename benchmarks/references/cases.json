@@ -31,5 +31,16 @@
       "return": "Attention returns to camera after turning",
       "occlusion": "Cyclist passes behind woman then reappears"
     }
+  },
+  "transition": {
+    "seed": 48,
+    "images": ["person.png", "market.png"],
+    "prompt": "Two shots separated by one abrupt hard cut. [Shot 1, 0-2 seconds] Close-up inside the cafe in <Picture 1>. The woman with black bob, ivory hair clip, teal sweater and orange jacket holds the yellow mug, lowers it and looks into the lens. HARD CUT to a different location. [Shot 2, 2-5 seconds] Medium shot outdoors in the rainy market street of <Picture 2>. The very same woman from <Picture 1> in the same orange jacket walks toward the camera with her face clearly visible. Stone arch and colorful stalls behind her, wet cobblestones. Cafe ambience cuts to outdoor rain and footsteps.",
+    "events": {
+      "cup": "The woman holds the mug before the cut",
+      "cut": "The cafe cuts directly to the outdoor street",
+      "walk": "The woman moves toward the camera in the second shot",
+      "street": "The arch and stalls are visible in the second shot"
+    }
   }
 }

@@ -224,6 +224,10 @@ def main():
         }
         if "face" in regions.meta:
             result["shared_faces"] = shared_faces(runs)
+        if args.case == "transition":
+            from transition import compare
+
+            result["transition"] = compare(paths, runs)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x") as out:
         json.dump(result, out, indent=2, allow_nan=False)

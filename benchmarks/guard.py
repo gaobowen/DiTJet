@@ -13,11 +13,13 @@ FOCUS = {
     "person": ("hand_and_mug", (152, 74, 306, 286), (10, 115)),
     "market": ("rider_and_walkers", (172, 94, 340, 226), (1, 101)),
     "pair": ("shoulder_and_rider", (250, 70, 374, 188), (37, 108)),
+    "transition": ("post_cut_subject", (174, 24, 338, 224), (51, 124)),
 }
 
 
-def region(video, case):
-    _, (x0, y0, x1, y1), (start, end) = FOCUS[case]
+def region(video, case, span=None):
+    _, (x0, y0, x1, y1), default = FOCUS[case]
+    start, end = span or default
     return video[start - 1 : end, :, y0:y1, x0:x1]
 
 
@@ -59,7 +61,7 @@ def grip_crop(video):
     )
 
 
-def measurements(video, reference, ssim):
+def measurements(video, reference, ssim, *, exclude=()):
     """Per-frame RGB similarity and error in signed consecutive frame differences."""
     if video.shape != reference.shape or len(video) < 2:
         raise ValueError("Expected matching video crops with at least two frames")
@@ -71,6 +73,10 @@ def measurements(video, reference, ssim):
     )
     residual = (video - reference) * 255
     motion_error = residual.diff(dim=0).abs().mean((1, 2, 3))
+    if exclude:
+        keep = torch.ones(len(motion_error), device=motion_error.device, dtype=torch.bool)
+        keep[list(exclude)] = False
+        motion_error = motion_error[keep]
     return {
         "ssim": scores.mean().item(),
         "ssim_p05": torch.quantile(scores, 0.05).item(),
@@ -91,6 +97,7 @@ def check_inputs(profiles, case, uuid):
         "detail_guard", False
     )
     adaptive = profiles[2]["options"].get("vram_profile") is not None
+    matched = adaptive and profiles[1]["options"].get("vram_profile") is not None
     common = None
     for i, p in enumerate(profiles):
         check_profile(case, p)
@@ -102,7 +109,15 @@ def check_inputs(profiles, case, uuid):
         compact = opts.pop("compact_weights", False)
         detail = opts.pop("detail_guard", False)
         profile = opts.pop("vram_profile", None)
-        if adaptive:
+        if matched:
+            if (
+                profile != profiles[2]["options"]["vram_profile"]
+                or not history
+                or not compact
+                or detail != (i > 0)
+            ):
+                raise ValueError("Expected matching adaptive profiles and compact controls")
+        elif adaptive:
             if (
                 (profile is not None) != (i == 2)
                 or not history
@@ -166,14 +181,22 @@ def evaluate(videos, case):
             )
     label, box, span = FOCUS[case]
     ref = load(videos[0])
+    excluded = set()
+    if case == "transition":
+        from transition import require_cut
+
+        excluded = {require_cut(decode(path)) - 1 for path in videos}
+        # Use only the intersection of all second shots.
+        span = (max(excluded) + 2, span[1])
+
     runs = []
     for path, info in zip(videos[1:], files[1:], strict=True):
         clip = load(path)
         runs.append(
             {
                 **info,
-                "whole": measurements(clip, ref, ssim),
-                "focus": measurements(region(clip, case), region(ref, case), ssim),
+                "whole": measurements(clip, ref, ssim, exclude=excluded),
+                "focus": measurements(region(clip, case, span), region(ref, case, span), ssim),
             }
         )
         if case == "person":
@@ -184,6 +207,7 @@ def evaluate(videos, case):
         "gpu_uuid": uuid,
         "case": case,
         "region": label,
+        "excluded_transition_start_frames": sorted(i + 1 for i in excluded),
         "xyxy": box,
         "frames": span,
         "runs": runs,

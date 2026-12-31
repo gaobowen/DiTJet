@@ -85,7 +85,7 @@ def free_bytes(plan, sizes):
     return plan.budget - used
 
 
-def expansion_plan(blocks, resident, spare, span):
+def expansion_plan(blocks, resident, spare, span, *, first_only=False):
     """Replace packed projections only in permanent slots, W8 and hot blocks first."""
     from .memory import _aligned
     from .quant import PackedLinear
@@ -111,6 +111,8 @@ def expansion_plan(blocks, resident, spare, span):
         if cost + growth <= spare:
             selected.setdefault(i, []).append(module)
             growth += cost
+            if first_only:
+                break
     return selected, growth
 
 
@@ -137,3 +139,53 @@ def expand_resident(block, layers):
         layer.resident_weight = weight
     for mapping, key, value in copies:
         mapping[key] = value
+
+
+def pipeline_plan(sizes, ff_sizes, baseline, span=None):
+    """Overlap H3 attention with FFN transfers in one partitioned GPU buffer.
+
+    For each FFN capacity, every block with a larger FFN has to be resident.
+    The other partition includes norms and all non-FFN weights. Their peaks
+    need not occur on the same block. Never reduce the negotiated KV depth.
+    """
+    from .memory import Plan
+
+    if not baseline.swapped:
+        return baseline
+    front = [s - f for s, f in zip(sizes, ff_sizes, strict=True)]
+    if min(front) <= 0 or min(ff_sizes) <= 0:
+        return baseline
+    passes = [15 if span and span[0] <= i < span[-1] else 20 for i in range(len(sizes))]
+    order = sorted(range(len(sizes)), key=lambda i: (passes[i], sizes[i]), reverse=True)
+    room = baseline.budget - baseline.kv_bytes
+    best = baseline
+    benefit = sum(sizes[i] * passes[i] for i in baseline.resident_indices)
+    for ff in set(ff_sizes):
+        required = {i for i, size in enumerate(ff_sizes) if size > ff}
+        spare = room - ff - sum(sizes[i] for i in required)
+        if spare <= 0:
+            continue
+        for head in set(front):
+            keep = required.union(i for i, size in enumerate(front) if size > head)
+            left = spare - head - sum(sizes[i] for i in keep - required)
+            if left < 0:
+                continue
+            for i in order:
+                if i not in keep and sizes[i] <= left:
+                    keep.add(i)
+                    left -= sizes[i]
+            score = sum(sizes[i] * passes[i] for i in keep)
+            if score > benefit or (score == benefit and head + ff < best.slot_bytes):
+                benefit = score
+                best = Plan(
+                    len(keep),
+                    len(sizes) - len(keep),
+                    1,
+                    head + ff,
+                    baseline.budget,
+                    tuple(sorted(keep)),
+                    baseline.kv_blocks,
+                    baseline.kv_bytes,
+                    ff,
+                )
+    return best

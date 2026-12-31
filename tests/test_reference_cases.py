@@ -171,3 +171,128 @@ def test_shared_frames_exclude_unmatched_detections():
     assert shared_faces([base, run([None] * 4)]) == {"frames": [], "means": [None, None]}
     with pytest.raises(ValueError):
         shared_faces([base, run([0.7])])
+
+
+def test_cut_requires_two_stable_shots_and_keeps_missing_faces():
+    import transition
+
+    rgb = torch.zeros((40, 3, 8, 8), dtype=torch.uint8)
+    for invalid in (
+        rgb,
+        rgb.clone().index_fill_(0, torch.tensor([16]), 200),
+        rgb.clone().index_fill_(0, torch.arange(5), 180),
+    ):
+        assert transition.detect(invalid)["first_post_frame"] is None
+        with pytest.raises(ValueError, match="hard cut"):
+            transition.require_cut(invalid)
+    rgb[15:] = 150
+    assert transition.require_cut(rgb) == 15
+    scores = {
+        k: {"per_frame": [0.1] * 15 + [0.8] * 25}
+        for k in ("person", "market", "flowers", "arch", "fruit")
+    }
+    scores["face"] = {"per_frame": [0.9] * 15 + [None] * 12 + [0.7] * 13}
+    run = {"file": "test.mp4", "frames": 40, "reference_scores": scores}
+    result = transition.evaluate(run, transition.detect(rgb))
+    assert result["post"]["frames"] == [16, 40]
+    assert result["post_first_half_second"]["face"]["mean"] is None
+    assert result["post"]["face"]["observed"] == 13
+    assert result["post"]["face"]["longest_gap"] == 12
+    assert result["face_delta"] == pytest.approx(-0.2)
+    assert result["market_delta"] == pytest.approx(0.7)
+    assert transition.evaluate(run, transition.detect(rgb[:25]))["post"] is None
+
+
+def test_cut_motion_excludes_discontinuity_and_preserves_frame_indices():
+    import motion
+    from guard import measurements
+
+    def model(a, b, **kwargs):
+        return [torch.zeros_like(a[:, :2])]
+
+    rgb = torch.zeros((28, 3, 128, 128), dtype=torch.uint8)
+    rgb[13:] = 160
+    result = motion.analyze(model, rgb, "cpu", 4, cut=13)
+    assert result["warp_mae_8bit"]["mean"] < 1e-4
+    assert result["speed_px"]["start_frames"] == [i for i in range(27) if i != 12]
+    assert result["acceleration_px"]["start_frames"] == [i for i in range(26) if i not in (11, 12)]
+    metrics = measurements(
+        rgb.float() / 255,
+        torch.zeros_like(rgb),
+        lambda a, b, **kw: torch.ones(len(a)),
+        exclude={12},
+    )
+    assert metrics["temporal_mae_8bit"] == 0
+    assert len(metrics["temporal_error_per_pair"]) == 26
+
+
+def test_post_comparison_uses_shared_detections_and_later_cut(monkeypatch, tmp_path):
+    import motion
+    import transition
+
+    files, runs = [], []
+    for i in (0, 1):
+        f = tmp_path / f"{i}.mp4"
+        f.write_bytes(bytes([i]))
+        files.append(f)
+        scores = {
+            k: {"per_frame": [0.5] * 30}
+            for k in ("person", "market", "flowers", "arch", "fruit", "face")
+        }
+        scores["face"]["per_frame"][20 + i] = None
+        runs.append({"file": f.name, "frames": 30, "reference_scores": scores})
+
+    def decode(f):
+        rgb = torch.zeros((30, 3, 2, 2), dtype=torch.uint8)
+        rgb[12 + int(f.stem) :] = 128
+        return rgb
+
+    monkeypatch.setattr(motion, "decode", decode)
+    assert transition.compare(files, runs)["common_post"]["frames"] == [
+        i for i in range(14, 31) if i not in (21, 22)
+    ]
+    monkeypatch.setattr(motion, "decode", lambda p: torch.zeros((30, 3, 2, 2), dtype=torch.uint8))
+    assert transition.compare(files, runs)["common_post"] is None
+
+
+def test_matched_transition_control_checks_profile_and_optimization_policy():
+    import guard
+    from reference_cases import CASES, CHECKSUMS
+
+    case = CASES["transition"]
+
+    def profile(enabled):
+        return {
+            "prompt": case["prompt"],
+            "input_sha256": [{"kind": "image", "sha256": CHECKSUMS[k]} for k in case["images"]],
+            "hardware": {"uuid": "test"},
+            "revision": "model",
+            "stages": {"denoise.denoise": {"reference_kv": {"blocks": 8}}},
+            "options": {
+                "sampler": "res20",
+                "denoiser": "h3",
+                "width": 512,
+                "height": 288,
+                "seed": case["seed"],
+                "vram_profile": "7g",
+                "compact_weights": True,
+                "feature_threshold": 0.12 if enabled else 0,
+                "detail_guard": enabled,
+                "token_recompute": enabled,
+                "motion_guard": enabled,
+                "token_history": "int8" if enabled else None,
+            },
+        }
+
+    profiles = [profile(False), profile(True), profile(True)]
+    guard.check_inputs(profiles, "transition", "test")
+    for key, value in (
+        ("vram_profile", "14g"),
+        ("detail_guard", False),
+        ("token_history", "bf16"),
+        ("feature_threshold", 0.14),
+    ):
+        invalid = profile(True)
+        invalid["options"][key] = value
+        with pytest.raises(ValueError):
+            guard.check_inputs([profiles[0], invalid, profiles[2]], "transition", "test")
